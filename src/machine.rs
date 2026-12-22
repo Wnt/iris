@@ -1485,7 +1485,11 @@ impl Machine {
             f("scsi1", &**scsi1)?;
         }
         f("seeq", &**hpc3.seeq())?;
+        // After hpc3, whose load replays the volume registers into HAL2.
         f("hpc3", hpc3)?;
+        if let Some(hal2) = hpc3.hal2() {
+            f("hal2", &**hal2)?;
+        }
         if let (Some(td), Some(at)) = (&self.board.testdev, self.gio_at("test_device")) {
             f(&at.to_string(), &**td)?;
         }

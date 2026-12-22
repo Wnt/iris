@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::devlog::LogModule;
 use std::time::{Duration, Instant};
 use std::io::Write;
-use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, Device, DmaClient};
+use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, Device, DmaClient, Saveable};
+use crate::snapshot::{field_u32, get_field, hex_u32, load_u16_slice, u16_slice_to_toml};
 use crate::config::{AudioConfig, AudioHost};
 use crate::hptimer::{TimerManager, TimerId, TimerReturn};
 use crate::dev::audio_dump::AudioDump;
@@ -323,7 +324,27 @@ struct Hal2State {
     vol_right: u8,
 }
 
+/// `(name, register words)` for every 16-bit register a snapshot keeps.
+macro_rules! snapshot_words {
+    ($s:ident, $one:path, $($m:tt)+) => {[
+        ("isr", $one($($m)+ $s.isr)), ("iar", $one($($m)+ $s.iar)), ("idr", $($m)+ $s.idr[..]),
+        ("codeca_ctrl", $($m)+ $s.codeca_ctrl[..]), ("codecb_ctrl", $($m)+ $s.codecb_ctrl[..]),
+        ("aestx_ctrl", $($m)+ $s.aestx_ctrl[..]), ("aesrx_ctrl", $($m)+ $s.aesrx_ctrl[..]),
+        ("bres_clock_sel", $($m)+ $s.bres_clock_sel[..]), ("bres_clock_inc", $($m)+ $s.bres_clock_inc[..]),
+        ("bres_clock_modctrl", $($m)+ $s.bres_clock_modctrl[..]),
+        ("dma_enable", $one($($m)+ $s.dma_enable)), ("dma_drive", $one($($m)+ $s.dma_drive)),
+        ("dma_endian", $one($($m)+ $s.dma_endian)), ("dma_relay", $one($($m)+ $s.dma_relay)),
+    ]};
+}
+
 impl Hal2State {
+    fn words(&self) -> [(&'static str, &[u16]); 14] {
+        snapshot_words!(self, std::slice::from_ref, &)
+    }
+    fn words_mut(&mut self) -> [(&'static str, &mut [u16]); 14] {
+        snapshot_words!(self, std::slice::from_mut, &mut)
+    }
+
     /// Rate of the generator a codec's CLKID selects. CLKID is the generator
     /// NUMBER (1..3) while `bres_clock_rate` is 0-based, so it needs the shift.
     /// CLKID 0 selects nothing; report 0 rather than inventing a rate.
@@ -1148,6 +1169,36 @@ impl Device for Hal2 {
     }
 }
 
+// ─── Snapshot ─────────────────────────────────────────────────────────────────
+
+/// The register file. The engines themselves are not kept: `start` arms each
+/// enabled one again from these registers, and codec A opens a fresh host
+/// stream.
+impl Saveable for Hal2 {
+    fn save_state(&self) -> toml::Value {
+        let s = self.state.lock();
+        let mut tbl = toml::map::Map::new();
+        for (name, v) in s.words() {
+            tbl.insert(name.into(), u16_slice_to_toml(v));
+        }
+        tbl.insert("vol_left".into(), hex_u32(s.vol_left as u32));
+        tbl.insert("vol_right".into(), hex_u32(s.vol_right as u32));
+        toml::Value::Table(tbl)
+    }
+
+    fn load_state(&self, v: &toml::Value) -> Result<(), String> {
+        let mut s = self.state.lock();
+        for (name, dst) in s.words_mut() {
+            load_u16_slice(get_field(v, name).ok_or_else(|| format!("no {name}"))?, dst);
+        }
+        s.vol_left = field_u32(v, "vol_left")? as u8;
+        s.vol_right = field_u32(v, "vol_right")? as u8;
+        // Derived from the generators' registers.
+        Self::update_rates(&mut s);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,6 +1305,40 @@ mod host_tests {
 
     /// An engine paces only while it is enabled and its channel is active, as on
     /// an idle Indy where IRIX leaves the engines on over stopped channels.
+    /// The guest programmed the chip before the snapshot and does not again:
+    /// a restore without its registers left IRIX's driver playing to an
+    /// engine that never ran.
+    #[test]
+    fn a_restored_chip_plays_on() {
+        let chip = || {
+            let chan: Arc<Switch> = Arc::default();
+            chan.set(true);
+            let h = Arc::new(Hal2::new(&Arc::new(TimerManager::new()), vec![chan]));
+            h.watch_dma();
+            h
+        };
+        let h = chip();
+        {
+            let mut s = h.state.lock();
+            for (i, (_, w)) in s.words_mut().into_iter().enumerate() {
+                for (j, r) in w.iter_mut().enumerate() { *r = (i * 16 + j + 1) as u16; }
+            }
+            s.codeca_ctrl[0] = 1 << CTRL1_CLOCK_SHIFT | (MODE_STEREO as u16) << CTRL1_MODE_SHIFT;
+            (s.bres_clock_sel[0], s.bres_clock_inc[0], s.bres_clock_modctrl[0]) = (0, 1, 0xFFFF);
+            s.dma_enable = DMA_EN_CODECA;
+            (s.vol_left, s.vol_right) = (0x12, 0x34);
+        }
+        let saved = h.save_state();
+
+        let r = chip();
+        r.load_state(&saved).unwrap();
+        assert_eq!(r.save_state(), saved);
+        assert_eq!(r.state.lock().bres_clock_rate[0], 48000);
+        Device::start(&*r);
+        assert!(r.timers.lock()[CODEC_A].is_some(), "codec A paces after a restore");
+        Device::stop(&*r);
+    }
+
     #[test]
     fn an_engine_paces_only_while_enabled_and_its_channel_is_active() {
         let chans: Vec<Arc<Switch>> = (0..3).map(|_| Arc::default()).collect();
