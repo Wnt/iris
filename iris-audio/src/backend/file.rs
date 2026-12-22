@@ -5,6 +5,10 @@
 //! the file. A stream behaves exactly as it would on a card at that rate
 //! and period, underruns included, which makes this the backend for
 //! machines with no sound and for tests that have to hear the result.
+//!
+//! On Linux the path may name a FIFO: whatever reads it gets the bare
+//! 16-bit samples, with no header, as they are played. Samples nobody
+//! reads are dropped: a full pipe never holds the stream up.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +19,8 @@ use std::time::{Duration, Instant};
 use crate::Error;
 use crate::backend::{Backend, OutputRequest, Render, RenderInfo, StreamHandle};
 use crate::format::DeviceFormat;
+#[cfg(target_os = "linux")]
+use crate::format::Sample;
 use crate::wav::WavWriter;
 
 pub struct FileBackend {
@@ -46,6 +52,55 @@ impl FileBackend {
     pub fn path(&self) -> &Path { &self.path }
 }
 
+/// The longest stretch played at once. The "card" owes no more after the
+/// process stood still (stopped by a signal, a suspended host): hours of
+/// silence would be made in memory in one piece.
+const MAX_CATCH_UP: Duration = Duration::from_millis(200);
+
+/// Where the card plays into.
+enum Sink {
+    Wav(WavWriter),
+    #[cfg(target_os = "linux")]
+    Fifo(std::fs::File),
+}
+
+impl Sink {
+    fn open(path: &Path, format: DeviceFormat) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+            const O_NONBLOCK: i32 = 0o4000;
+            if std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo()) {
+                // Reading too, so that opening needs no reader and the last
+                // reader's leaving raises no SIGPIPE.
+                return std::fs::File::options().read(true).write(true).custom_flags(O_NONBLOCK).open(path).map(Self::Fifo);
+            }
+        }
+        WavWriter::create(path, format.rate, format.channels).map(Self::Wav)
+    }
+
+    fn append(&mut self, samples: &[f32]) -> std::io::Result<()> {
+        match self {
+            Self::Wav(wav) => wav.append(samples),
+            #[cfg(target_os = "linux")]
+            Self::Fifo(pipe) => {
+                use std::io::Write;
+                // PIPE_BUF: a write of at most this many bytes is taken
+                // whole or not at all, so a full pipe never splits a frame.
+                for block in samples.chunks(4096 / 2) {
+                    let bytes: Vec<u8> = block.iter().flat_map(|&s| i16::from_f32(s).to_le_bytes()).collect();
+                    match pipe.write(&bytes) {
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() != std::io::ErrorKind::Interrupted => return Err(e),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 struct FileStream {
     path: PathBuf,
     stop: Arc<AtomicBool>,
@@ -75,7 +130,7 @@ impl Backend for FileBackend {
             return Err(Error::Backend { backend: "file", message: format!("{} is already being played into", self.path.display()) });
         }
         let format = DeviceFormat { rate: self.rate, channels: request.channels };
-        let spawned = WavWriter::create(&self.path, format.rate, format.channels).map_err(Error::from).and_then(|mut wav| {
+        let spawned = Sink::open(&self.path, format).map_err(Error::from).and_then(|mut sink| {
             let stop = Arc::new(AtomicBool::new(false));
             let (stop_t, period) = (stop.clone(), self.period);
             let thread = std::thread::Builder::new().name("iris-audio file".into()).spawn(move || {
@@ -86,13 +141,15 @@ impl Backend for FileBackend {
                 while !stop_t.load(Relaxed) {
                     std::thread::sleep(period);
                     let due = (start.elapsed().as_nanos() * u128::from(format.rate) / 1_000_000_000) as u64;
+                    let limit = (MAX_CATCH_UP.as_nanos() * u128::from(format.rate) / 1_000_000_000) as u64;
+                    played = played.max(due.saturating_sub(limit));
                     buf.clear();
                     buf.resize((due - played) as usize * format.channels, 0.0);
                     render.render(&mut buf, &RenderInfo { device_delay: Some(Duration::ZERO), device_underruns: 0 });
                     played = due;
                     // A full disk ends the stream; the guest sees a device
                     // that stopped taking frames.
-                    if wav.append(&buf).is_err() {
+                    if sink.append(&buf).is_err() {
                         return;
                     }
                 }
@@ -176,5 +233,31 @@ mod tests {
         assert!(audio.open_output(OutputConfig::default()).is_err());
         // And the failure does not leave the backend marked busy.
         assert!(matches!(audio.open_output(OutputConfig::default()), Err(Error::Io(_))));
+    }
+
+    /// A pipe gets bare samples, and one nobody reads does not stop the stream.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_gets_bare_samples_and_never_blocks() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = Temp::new("file-backend.fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&tmp.0).status().unwrap().success());
+        let format = DeviceFormat { rate: 48000, channels: 2 };
+        let mut sink = Sink::open(&tmp.0, format).unwrap();
+        assert!(matches!(sink, Sink::Fifo(_)));
+        // Far more than a pipe holds.
+        for _ in 0..200 {
+            sink.append(&[0.5, -0.5].repeat(2400)).unwrap();
+        }
+        let mut pipe = std::fs::File::options().read(true).custom_flags(0o4000).open(&tmp.0).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 65536]);
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 { break; }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(got.len() >= 4096 && got.len() % 4 == 0, "{} bytes", got.len());
+        let frame: Vec<u8> = [0.5f32, -0.5].iter().flat_map(|&s| i16::from_f32(s).to_le_bytes()).collect();
+        assert!(got.chunks(4).all(|f| f == frame));
     }
 }
