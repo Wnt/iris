@@ -731,6 +731,14 @@ pub struct Restored {
     kept: Option<Box<Kept>>,
 }
 
+impl Restored {
+    /// kernel-hive: the snapshot a `ci_rollback` would return to from memory,
+    /// if its image is still held.
+    pub fn rollback_name(&self) -> Option<&str> {
+        self.kept.as_ref().and(self.name.as_deref())
+    }
+}
+
 /// A snapshot read and checked, ready to put into a machine.
 pub struct Kept {
     pub image: Image<'static>,

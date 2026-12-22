@@ -3868,6 +3868,10 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub headless: bool,
 
+    /// kernel-hive: no host window, and nothing else changed (unlike --ci).
+    #[arg(long = "no-window", default_value_t = false)]
+    pub no_window: bool,
+
     /// Disable host audio output; graphics is unaffected
     #[arg(long = "noaudio", default_value_t = false)]
     pub no_audio: bool,

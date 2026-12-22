@@ -247,6 +247,13 @@ pub mod hostinput;
 pub mod keysym;
 pub mod vnc;
 pub mod ports;
+/// kernel-hive station planes: input (mamectl/1), reset, frames (IFB1 shm).
+#[cfg(unix)]
+pub mod ctlsock;
+#[cfg(unix)]
+pub mod kh_ctl;
+#[cfg(unix)]
+pub mod shmpub;
 pub use iris_cpu::exp;
 pub mod gdb_stub;
 pub mod snapshot;

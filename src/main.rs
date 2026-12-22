@@ -75,7 +75,8 @@ fn main() {
     // opens where it always has, after the machine. winit allows one event
     // loop per process, failed attempts included, so this one is kept for
     // the window below.
-    let wants_window = !headless && !(ci_enabled && !ci_display);
+    let no_window = std::env::args().any(|a| a == "--no-window");
+    let wants_window = !headless && !no_window && !(ci_enabled && !ci_display);
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let mut early_loop = (wants_window && gpu_raster).then(winit::event_loop::EventLoop::new);
     #[cfg(all(feature = "wgpu", not(any(target_os = "ios", target_os = "android"))))]
@@ -127,7 +128,41 @@ fn main() {
 
     start_perfetto(perfetto);
 
+    // kernel-hive: the station's frame plane, installed before the CPU runs so
+    // the startup restore can republish through it. A set knob that cannot be
+    // honoured is fatal: a dead frame plane looks like a wedged guest.
+    #[cfg(unix)]
+    if !wants_window && std::env::var_os(iris::shmpub::ENV_PATH).is_some_and(|v| !v.is_empty()) {
+        let installed = match machine.get_display() {
+            Some(d) => iris::shmpub::install(&d).map_err(|e| e.to_string()),
+            None => Err("no graphics board to capture".into()),
+        };
+        match installed {
+            Ok(_) => iris::kh_ctl::set_fbsync_hook(Box::new(iris::shmpub::request_fbsync)),
+            Err(e) => {
+                eprintln!("iris: {}: {e}", iris::shmpub::ENV_PATH);
+                std::process::exit(1);
+            }
+        }
+    }
+    // kernel-hive: the station's one control socket (input and reset verbs).
+    #[cfg(unix)]
+    let _ctl_server = std::env::var("IRIS_CTL_SOCK").ok().filter(|p| !p.trim().is_empty()).map(|p| {
+        let m: *mut dyn iris::workstation::Workstation = &mut *machine;
+        // SAFETY: the machine lives until the process ends.
+        unsafe { iris::ctlsock::start_server(m, p.trim()) }.unwrap_or_else(|e| {
+            eprintln!("iris: {e}");
+            std::process::exit(1);
+        })
+    });
+
     machine.start();
+
+    // kernel-hive: IRIS_STATE=<name> restores that snapshot, not a cold boot.
+    #[cfg(unix)]
+    if std::env::var_os("IRIS_CTL_SOCK").is_some_and(|v| !v.is_empty()) {
+        iris::kh_ctl::startup_restore(&mut *machine);
+    }
 
     // Ctrl-C, a kill or a closed terminal ends the process; flush the disks
     // first, as `quit` does.
@@ -181,12 +216,14 @@ fn main() {
     // A machine with no graphics board (an Octane without one) runs on its
     // serial console, as headless does.
     let no_board = machine.get_display().is_none();
-    let show_window = !headless && !no_board && !(ci_enabled && !ci_display);
+    let show_window = !headless && !no_window && !no_board && !(ci_enabled && !ci_display);
     if !show_window {
         if headless {
             eprintln!("iris: running headless (no window)");
         } else if no_board {
             eprintln!("iris: no graphics board attached: running on the serial console, no window");
+        } else if no_window {
+            eprintln!("iris: --no-window (graphics alive, no host window)");
         } else if ci_enabled {
             eprintln!("iris: --ci mode (REX3 rendering to offscreen buffer, no window)");
         }

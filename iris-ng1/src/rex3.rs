@@ -2094,6 +2094,12 @@ impl Rex3 {
         self.fb_dirty.store(true, Ordering::Release);
     }
 
+
+    /// kernel-hive: the VT-timing cursor X correction the compositor applies,
+    /// or None while a compose holds the screen.
+    pub fn try_cursor_x_adjust(&self) -> Option<i32> {
+        self.display.try_lock().map(|d| d.screen.cursor_x_adjust)
+    }
     /// Program VC2 with a host-side Newport timing preset (see a `newport` entry's `resolution`).
     pub fn apply_display_resolution(&self, mode: crate::vc2_timings::NewportResolution) {
         #[cfg(feature = "wgpu")]
