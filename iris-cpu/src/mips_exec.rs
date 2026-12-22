@@ -11469,7 +11469,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
             // --features idle-pause). When compiled in, set IRIS_IDLE=0 to keep
             // spinning the host CPU at runtime (for benchmarking/debug).
             //
-            // The detector samples the PC once per 32 sample calls (about 320
+            // The detector samples the PC once per 31 sample calls (about 340
             // instructions in the batch loop) and parks only when the execution
             // stayed inside one long, narrow, kernel code window with
             // interrupts enabled and nothing pending (a pending masked line is
@@ -11483,6 +11483,9 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
             // (`IdleParkState::wants_probe`).
             #[cfg(all(feature = "idle-pause", feature = "jitv2"))]
             let mut probe_next = false;
+            // Batches to keep short after a park (`idle_park::SHORT_BATCHES`).
+            #[cfg(feature = "idle-pause")]
+            let mut short_left = 0u32;
 
             while running.load(Ordering::Relaxed) {
                 // Another thread is holding this CPU: stop here, between
@@ -11532,6 +11535,15 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                 #[cfg(all(feature = "idle-pause", feature = "jitv2"))]
                 let jit_on = jit_on && !probing;
 
+                #[cfg(all(feature = "lightning", feature = "idle-pause"))]
+                let batch = if short_left > 0 {
+                    short_left -= 1;
+                    crate::idle_park::SHORT_BATCH
+                } else {
+                    1000
+                };
+                #[cfg(all(feature = "lightning", not(feature = "idle-pause")))]
+                let batch = 1000;
                 #[cfg(feature = "lightning")]
                 {
                     // No breakpoints possible in lightning mode; 10x manual
@@ -11539,7 +11551,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                     // larger block.
                     if jit_on {
                         #[cfg(feature = "jitv2")]
-                        for _ in 0..1000 {
+                        for _ in 0..batch {
                             guard.step_jit(); guard.step_jit(); guard.step_jit(); guard.step_jit(); guard.step_jit();
                             guard.step_jit(); guard.step_jit(); guard.step_jit(); guard.step_jit(); guard.step_jit();
                             #[cfg(feature = "idle-pause")]
@@ -11547,9 +11559,11 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                         }
                     } else {
                         // is this going to be a problem for netbsd?
-                        for _ in 0..1000 {
+                        for _ in 0..batch {
                             guard.step_int(); guard.step_int(); guard.step_int(); guard.step_int(); guard.step_int();
                             guard.step_int(); guard.step_int(); guard.step_int(); guard.step_int(); guard.step_int();
+                            // An odd eleventh: see `idle_park::SAMPLE_EVERY`.
+                            guard.step_int();
                             #[cfg(feature = "idle-pause")]
                             idle_state.sample(&guard.core);
                         }
@@ -11597,6 +11611,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                 if crate::idle_park::idle_park_enabled() {
                     let decision = idle_state.update(&guard.core);
                     let parked = matches!(decision, crate::idle_park::IdleDecision::Park);
+                    if parked { short_left = crate::idle_park::SHORT_BATCHES; }
                     match decision {
                         crate::idle_park::IdleDecision::Park => {
                             drop(guard);

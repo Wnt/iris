@@ -13,14 +13,22 @@ use crate::mips_core::MipsCore;
 use crate::smp::{HOST_PARK_BIT, MAX_CPUS};
 
 /// PCs kept for the idle-window test. The batch run loop calls [`sample`]
-/// after each ten-instruction group, so with [`SAMPLE_EVERY`] = 32 the ring
+/// after each ten-instruction group, so with [`SAMPLE_EVERY`] = 31 the ring
 /// spans about 10,000 guest instructions — several iterations of even a long
 /// idle loop. The single-step path spans 32.
 const PC_RING: usize = 32;
 /// Number of [`sample`] calls between recorded PCs. The batch loop calls it
-/// after every ten instructions (~320 guest instructions per record); the
+/// after every ten or eleven instructions (~330 per record); the
 /// single-step path calls it after each instruction.
-const SAMPLE_EVERY: u32 = 32;
+///
+/// The interpreted batch steps [`PROBE_GROUP`] times a call, and neither
+/// number divides a common loop length: 320 steps between samples (32 calls
+/// of ten) saw IRIX 6.5's 60-step IP22 idle loop at the same three PCs for
+/// good, too few for [`CLUSTER_MIN_DISTINCT`], and the guest never parked.
+const SAMPLE_EVERY: u32 = 31;
+/// Interpreted steps between two [`sample`] calls of the batch run loop.
+#[cfg(test)]
+const PROBE_GROUP: usize = 11;
 /// A "cluster" is a run of sorted sample PCs no more than this far apart.
 /// IRIX's idle path is one hot loop plus a few helper functions (spl, the
 /// ll/sc lock) reached by calls, so it is a cluster, not one contiguous
@@ -45,6 +53,13 @@ const IDLE_STREAK: u32 = 1;
 /// count as idle: one batch's worth (1000 instructions, a sample every ~320),
 /// less one for a helper the idle loop calls from outside its own range.
 const RECENT_SAMPLES: usize = 3;
+/// Groups in a batch while a park is recent: a whole batch of compiled code
+/// is 10,000 regions, about a millisecond, and IRIX's fast clock wakes the
+/// CPU every two, so an idle guest ran as long as it slept. This many still
+/// hold [`RECENT_SAMPLES`] new samples.
+pub const SHORT_BATCH: u32 = RECENT_SAMPLES as u32 * SAMPLE_EVERY + 7;
+/// Short batches after a park: room for the handler that ended it.
+pub const SHORT_BATCHES: u32 = 16;
 /// Compiled batches between two probe runs of a stationary compiled loop
 /// that the last run did not find idle: a busy kernel loop with one exit
 /// loses one run ([`PROBE_RUN`] interpreted batches) in this many.
@@ -1136,6 +1151,33 @@ mod tests {
             matches!(drive(&mut st, &mut core, &pcs), IdleDecision::Park),
             "the 6.5 scheduler idle path must be recognised"
         );
+    }
+
+    /// IRIX 6.5's idle loop on IP22, one iteration: 60 interpreter steps
+    /// through three pieces of kernel text. Sampled as the batch loop does,
+    /// from every phase, it must be recognised.
+    #[test]
+    fn update_parks_the_sixty_step_ip22_idle_loop() {
+        let text = |at: u64, n: u64| (0..n).map(move |i| at + 4 * i);
+        let iteration: Vec<u64> = text(0xffff_ffff_8800_58a0, 16)
+            .chain(text(0xffff_ffff_880e_7dc8, 39))
+            .chain(text(0xffff_ffff_8815_4d6c, 5))
+            .collect();
+        assert_eq!(iteration.len(), 60);
+        for phase in 0..iteration.len() {
+            let mut core = kernel_idle();
+            let mut st = IdleParkState::ready();
+            let mut at = phase;
+            let parked = (0..PROBE_RUN).any(|_| {
+                for _ in 0..1000 {
+                    at = (at + PROBE_GROUP) % iteration.len();
+                    core.pc = iteration[at];
+                    st.sample(&core);
+                }
+                matches!(st.update(&core), IdleDecision::Park)
+            });
+            assert!(parked, "phase {phase}");
+        }
     }
 
     /// After a park the ring still holds the idle loop, but the CPU may be
