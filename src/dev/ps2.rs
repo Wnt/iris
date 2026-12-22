@@ -629,6 +629,26 @@ impl Ps2Controller {
 
     /// Whether the guest has turned the mouse on: until it has, moves and
     /// clicks are dropped.
+    /// kernel-hive: whether the guest's keyboard and AUX ports accept
+    /// injection now; `push_kb`/`push_mouse_input` drop input silently when not.
+    pub fn input_ready(&self) -> (bool, bool) {
+        if !self.running.load(Ordering::Relaxed) {
+            return (false, false);
+        }
+        let state = self.state.lock();
+        (state.scanning_enabled && state.config & 0x10 == 0, state.mouse_enabled && state.config & 0x20 == 0)
+    }
+
+    /// kernel-hive: force an interrupt edge after a snapshot restore. The
+    /// restored guest has already taken the interrupt whose level the restore
+    /// reinstates, and waits for the next edge.
+    pub fn resync_interrupt_after_restore(&self) {
+        if let Some(line) = &self.irq {
+            line.set(false);
+        }
+        self.update_interrupt();
+    }
+
     pub fn mouse_enabled(&self) -> bool {
         if let Some(sink) = self.sink.get() {
             return sink.mouse_enabled();
