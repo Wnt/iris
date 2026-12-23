@@ -5952,6 +5952,7 @@ impl Rex3 {
                 for (i, &v) in tmp.iter().enumerate() { vc2.regs[i] = v as u16; }
             }
             if let Some(r) = get_field(vv, "ram") { load_u16_slice(r, &mut vc2.ram); }
+            vc2.restored();
             vc2.dirty = true;
         }
 

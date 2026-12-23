@@ -110,7 +110,7 @@ use crate::machine::Machine;
 use crate::dev::ps2::Ps2Controller;
 use crate::dev::ng1::rex3::Rex3;
 use crate::workstation::Workstation;
-use crate::dev::ng1::vc2::{VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_Y_LOC};
+use crate::dev::ng1::vc2::{CursorSwaps, VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_Y_LOC};
 
 pub const PROTO_ID: &str = "mamectl/1";
 
@@ -306,6 +306,55 @@ struct BtnItem {
     btn: u8,
     down: bool,
     ack: AckRef,
+    /// The newest target stated after this edge. It waits for the edge, so a
+    /// press lands where the visitor pressed and the drag starts from there,
+    /// however soon the hand moves on.
+    then: Option<Target>,
+}
+
+/// Where a MOVEA wants the pointer.
+struct Target {
+    tx: i32,
+    ty: i32,
+    seq: String,
+}
+
+/// The cursor's hot spot, tracked from the changes the VC2 books
+/// (`CursorSwaps`): the registers place the picture, and the pointer is this
+/// far into it. The arrow the golden parks has its hot spot at 0,0, so a
+/// change back to that picture also clears any error picked up on the way.
+#[derive(Clone, Copy, Default)]
+struct HotSpot {
+    x: i32,
+    y: i32,
+    epoch: Option<u32>,
+    seq: u32,
+    dx: i32,
+    dy: i32,
+    arrow: u64,
+}
+
+impl HotSpot {
+    /// Take in what the VC2 has booked; true when something changed.
+    fn follow(&mut self, s: &CursorSwaps) -> bool {
+        if self.epoch != Some(s.epoch) {
+            // A restore, or the first look: whatever is up now is the arrow.
+            *self = HotSpot { epoch: Some(s.epoch), arrow: s.picture, ..HotSpot::default() };
+        }
+        if self.seq == s.seq {
+            return false;
+        }
+        let (dx, dy) = (s.dx - self.dx, s.dy - self.dy);
+        (self.seq, self.dx, self.dy) = (s.seq, s.dx, s.dy);
+        if s.picture == self.arrow {
+            (self.x, self.y) = (0, 0);
+        } else {
+            // The hot spot is inside the 32 x 32 picture.
+            self.x = (self.x - dx).clamp(0, 31);
+            self.y = (self.y - dy).clamp(0, 31);
+        }
+        true
+    }
 }
 
 /// A MOVEP delta being bled out at the pacing budget.
@@ -698,6 +747,7 @@ struct Engine {
     /// earliest wall time the next MOVEA round may issue counts
     next_round: Instant,
     last_cur: (i32, i32),
+    hot: HotSpot,
 }
 
 fn engine_loop(shared: Arc<Shared>) {
@@ -719,6 +769,7 @@ fn engine_loop(shared: Arc<Shared>) {
         next_stat: now + cfg.stat_period,
         next_round: now,
         last_cur: (0, 0),
+        hot: HotSpot::default(),
     };
     let tick = cfg.move_window.min(Duration::from_millis(5));
     while !e.shared.stop.load(Ordering::Acquire) {
@@ -729,6 +780,7 @@ fn engine_loop(shared: Arc<Shared>) {
             };
             e.exec(cmd);
         }
+        e.follow_hot_spot();
         // 2. run the pacers
         e.step_keys();
         e.step_clicks();
@@ -757,10 +809,23 @@ impl Engine {
     /// compositor uses to draw the glyph — so what this returns is where the
     /// arrow is in the frame the visitor sees, which is the only definition
     /// that makes `cursor-locate.py` and the pointer proofs agree.
-    fn reading(&self) -> Option<(i32, i32)> {
+    ///
+    /// The hot spot is added, so under any other cursor this is still the
+    /// pointer and not the corner of the picture. The registers and the booked
+    /// changes are read under one lock, so they always belong together.
+    fn reading(&mut self) -> Option<(i32, i32)> {
         let r = self.shared.rex3.as_ref()?;
         let (rx, ry) = {
             let vc2 = r.vc2.lock();
+            if self.hot.follow(&vc2.swaps) {
+                self.shared.trace(&format!(
+                    "HOT {},{} swap={} gap_us={}",
+                    self.hot.x,
+                    self.hot.y,
+                    self.hot.seq,
+                    vc2.swaps.gap.as_micros()
+                ));
+            }
             (
                 vc2.regs[VC2_REG_CURRENT_CURSOR_X as usize] as i32,
                 // CURSOR_Y_LOC (0x03), NOT WORKING_CURSOR_Y (0x0d). The working
@@ -782,9 +847,27 @@ impl Engine {
         // the pixel at 5 of 7 targets. Cached rather than read per verb, so a
         // lock lost to a compose pass cannot quietly shift the pointer.
         Some((
-            rx + self.shared.cfg.cal_x + self.shared.x_adjust.load(Ordering::Relaxed),
-            ry + self.shared.cfg.cal_y,
+            rx + self.hot.x + self.shared.cfg.cal_x + self.shared.x_adjust.load(Ordering::Relaxed),
+            ry + self.hot.y + self.shared.cfg.cal_y,
         ))
+    }
+
+    /// Keep up with cursor changes while no target is in flight.
+    fn follow_hot_spot(&mut self) {
+        let _ = self.reading();
+    }
+
+    fn start_flight(&mut self, t: Target) {
+        let last_read = self.reading().unwrap_or((0, 0));
+        self.flight = Some(Flight {
+            tx: t.tx,
+            ty: t.ty,
+            seq: t.seq,
+            rounds: 0,
+            last_issue: (0, 0),
+            last_read,
+            started: Instant::now(),
+        });
     }
 
     fn clamp_target(&self, x: i64, y: i64) -> (i32, i32) {
@@ -895,15 +978,12 @@ impl Engine {
                 let (tx, ty) = self.clamp_target(x, y);
                 // Latest-wins: a new target replaces the in-flight one, and the
                 // old flight's EV is never emitted (the client already moved on).
-                self.flight = Some(Flight {
-                    tx,
-                    ty,
-                    seq: ack.seq.clone(),
-                    rounds: 0,
-                    last_issue: (0, 0),
-                    last_read: self.reading().unwrap_or((0, 0)),
-                    started: Instant::now(),
-                });
+                // Behind a button edge that has yet to be applied it waits.
+                let t = Target { tx, ty, seq: ack.seq.clone() };
+                match self.btnq.back_mut() {
+                    Some(edge) => edge.then = Some(t),
+                    None => self.start_flight(t),
+                }
                 // MOVEA acks on ACCEPT; completion rides EV MOVEA.
                 self.shared.reply_ok(&ack, "");
                 self.shared
@@ -919,7 +999,7 @@ impl Engine {
                         .shared
                         .reply_err(&ack, "mouseoff", "guest AUX port disabled");
                 }
-                self.btnq.push_back(BtnItem { btn, down, ack });
+                self.btnq.push_back(BtnItem { btn, down, ack, then: None });
             }
             "CLICK1" | "CLICK2" | "CLICK3" | "DCLICK1" => {
                 let btn = if verb == "DCLICK1" {
@@ -1003,9 +1083,11 @@ impl Engine {
                         self.shared.reply_ok(
                             &ack,
                             &format!(
-                                "x={} y={} trusted=1 gain={:.3},{:.3} kbd={} mouse={} xadj={}",
+                                "x={} y={} hot={},{} trusted=1 gain={:.3},{:.3} kbd={} mouse={} xadj={}",
                                 x,
                                 y,
+                                self.hot.x,
+                                self.hot.y,
                                 self.gain.x,
                                 self.gain.y,
                                 kb as u8,
@@ -1297,6 +1379,10 @@ impl Engine {
                 item.ack.seq, item.btn, item.down
             ));
             self.shared.reply_ok(&item.ack, "");
+            if let Some(t) = item.then {
+                self.start_flight(t);
+                return; // a later edge waits for this target in turn
+            }
         }
     }
 
@@ -1376,6 +1462,27 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(before, seen.len(), "duplicate name in NAMES");
+    }
+
+    #[test]
+    fn the_hot_spot_follows_cursor_changes() {
+        let mut s = CursorSwaps { picture: 7, ..CursorSwaps::default() };
+        let mut h = HotSpot::default();
+        assert!(!h.follow(&s));
+        (s.seq, s.dx, s.dy, s.picture) = (1, -15, -14, 8);
+        assert!(h.follow(&s));
+        assert_eq!((h.x, h.y), (15, 14));
+        // Back to the arrow with a pixel of motion mixed in: exact again.
+        (s.seq, s.dx, s.dy, s.picture) = (2, 1, -1, 7);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (0, 0));
+        (s.seq, s.dx, s.dy, s.picture) = (3, -7, -9, 9);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (8, 8));
+        // A restore starts over with the picture it brought.
+        s = CursorSwaps { epoch: 1, picture: 7, ..CursorSwaps::default() };
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (0, 0));
     }
 
     #[test]

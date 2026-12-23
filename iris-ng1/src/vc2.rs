@@ -127,6 +127,34 @@ fn vc2_reg_name(idx: usize) -> &'static str {
     }
 }
 
+/// Words in the cursor picture: 32 x 32 pixels, two planes.
+const CURSOR_WORDS: usize = 128;
+
+/// What the guest's cursor changes say about the cursor's hot spot.
+///
+/// X programs the position registers with `pointer + 31 - hotspot`, so a new
+/// cursor picture is followed by a position write that moves the registers by
+/// the difference between the two hot spots while the pointer stands still.
+/// No register holds the hot spot itself. The first position write after a
+/// picture change is therefore booked here, at the write, where it can't be
+/// taken for pointer motion.
+#[derive(Clone, Debug, Default)]
+pub struct CursorSwaps {
+    /// Counts the changes booked.
+    pub seq: u32,
+    /// Sum of the register steps the changes caused.
+    pub dx: i32,
+    pub dy: i32,
+    /// Hash of the picture the last booked change put up.
+    pub picture: u64,
+    /// Time from the last picture write to the position write.
+    pub gap: std::time::Duration,
+    /// Moves when a restore replaced the registers under the reader.
+    pub epoch: u32,
+    /// The position registers before the change, and when it was written.
+    pending: Option<(u16, u16, std::time::Instant)>,
+}
+
 pub struct Vc2 {
     pub index: u8,
     pub regs: [u16; 32],
@@ -135,6 +163,7 @@ pub struct Vc2 {
     /// Moves when the video timing tables may have changed: a RAM write,
     /// or the video entry pointer.
     pub timing_gen: u32,
+    pub swaps: CursorSwaps,
 }
 
 impl Vc2 {
@@ -145,7 +174,49 @@ impl Vc2 {
             ram: vec![0; 32768],
             timing_gen: 0,
             dirty: true,
+            swaps: CursorSwaps::default(),
         }
+    }
+
+    /// The cursor picture is changing: remember where the registers stood.
+    fn cursor_picture_write(&mut self) {
+        let at = match self.swaps.pending {
+            // A picture is many writes, and only the first saw the old place.
+            Some((x, y, _)) => (x, y),
+            None => (self.regs[VC2_REG_CURRENT_CURSOR_X as usize], self.regs[VC2_REG_CURSOR_Y_LOC as usize]),
+        };
+        self.swaps.pending = Some((at.0, at.1, std::time::Instant::now()));
+    }
+
+    /// The position registers were written: the first write after a picture
+    /// change is the hot spot's.
+    fn cursor_position_write(&mut self) {
+        let Some((x0, y0, at)) = self.swaps.pending.take() else { return };
+        let step = |now: u16, was: u16| now.wrapping_sub(was) as i16 as i32;
+        self.swaps.dx += step(self.regs[VC2_REG_CURRENT_CURSOR_X as usize], x0);
+        self.swaps.dy += step(self.regs[VC2_REG_CURSOR_Y_LOC as usize], y0);
+        self.swaps.gap = at.elapsed();
+        self.swaps.picture = self.cursor_picture_hash();
+        self.swaps.seq = self.swaps.seq.wrapping_add(1);
+    }
+
+    fn cursor_picture_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let start = self.regs[VC2_REG_CURSOR_ENTRY_PTR as usize] as usize;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for i in 0..CURSOR_WORDS {
+            self.ram[(start + i) % self.ram.len()].hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The registers were replaced wholesale (a restore): start over.
+    pub fn restored(&mut self) {
+        self.swaps = CursorSwaps {
+            epoch: self.swaps.epoch.wrapping_add(1),
+            picture: self.cursor_picture_hash(),
+            ..CursorSwaps::default()
+        };
     }
 
     fn update_temp_hi(&mut self, reg_idx: usize, val: u16) {
@@ -203,12 +274,16 @@ impl Vc2 {
             };
             dlog!(LogModule::Vc2, "VC2 Write Reg {:02x} [{}] <- {:04x}{}", idx, reg_name, val, extra);
         }
+        if idx == VC2_REG_CURSOR_ENTRY_PTR as usize && self.regs[idx] != val {
+            self.cursor_picture_write();
+        }
         self.regs[idx] = val;
         if idx == VC2_REG_VIDEO_ENTRY_PTR as usize {
             self.timing_gen = self.timing_gen.wrapping_add(1);
         }
         if idx == VC2_REG_CURSOR_Y_LOC as usize {
             self.regs[VC2_REG_CURRENT_CURSOR_X as usize] = self.regs[VC2_REG_CURSOR_X_LOC as usize];
+            self.cursor_position_write();
         }
         self.dirty = true;
     }
@@ -240,6 +315,10 @@ impl Vc2 {
                     let addr = self.regs[VC2_REG_RAM_ADDR as usize] as usize;
                     if addr < self.ram.len() {
                         dlog!(LogModule::Vc2, "VC2 RAM Write [{:04x}] = {:04x}", addr, w);
+                        let first = self.regs[VC2_REG_CURSOR_ENTRY_PTR as usize] as usize;
+                        if (first..first + CURSOR_WORDS).contains(&addr) && self.ram[addr] != w {
+                            self.cursor_picture_write();
+                        }
                         self.ram[addr] = w;
                         self.regs[VC2_REG_RAM_ADDR as usize] = (addr.wrapping_add(1) & 0x7FFF) as u16;
                         self.dirty = true;
@@ -352,5 +431,46 @@ impl Vc2 {
 impl Default for Vc2 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    fn reg(v: &mut Vc2, idx: u8, val: u16) {
+        v.write(0, (idx as u32) << 24 | (val as u32) << 8, 32);
+    }
+    fn place(v: &mut Vc2, x: u16, y: u16) {
+        reg(v, VC2_REG_CURSOR_X_LOC, x);
+        reg(v, VC2_REG_CURSOR_Y_LOC, y);
+    }
+    fn picture(v: &mut Vc2, word: u16) {
+        reg(v, VC2_REG_RAM_ADDR, 0x100);
+        for _ in 0..CURSOR_WORDS {
+            v.write(3, word as u32, 16);
+        }
+    }
+
+    #[test]
+    fn a_new_picture_books_its_hot_spot_and_motion_does_not() {
+        let mut v = Vc2::new();
+        reg(&mut v, VC2_REG_CURSOR_ENTRY_PTR, 0x100);
+        place(&mut v, 500, 400);
+        v.restored();
+        let arrow = v.swaps.picture;
+        place(&mut v, 530, 410);
+        assert_eq!((v.swaps.seq, v.swaps.dx, v.swaps.dy), (0, 0, 0));
+        // A corner cursor with its hot spot at 15,14.
+        picture(&mut v, 0x5555);
+        place(&mut v, 515, 396);
+        assert_eq!((v.swaps.seq, v.swaps.dx, v.swaps.dy), (1, -15, -14));
+        assert_ne!(v.swaps.picture, arrow);
+        place(&mut v, 600, 300);
+        assert_eq!((v.swaps.seq, v.swaps.dx, v.swaps.dy), (1, -15, -14));
+        picture(&mut v, 0);
+        place(&mut v, 615, 314);
+        assert_eq!((v.swaps.seq, v.swaps.dx, v.swaps.dy), (2, 0, 0));
+        assert_eq!(v.swaps.picture, arrow);
     }
 }
