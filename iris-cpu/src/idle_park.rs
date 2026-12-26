@@ -213,6 +213,12 @@ fn kick_peers(core: &MipsCore) {
 /// a user-dominated ring is refused, so a user process spinning is never
 /// parked.
 pub struct IdleParkState {
+    /// kernel-hive: where the guest's idle loop is, from `IRIS_IDLE_LOOP`.
+    /// A uniprocessor has no peer to compare its cluster with
+    /// ([`SHARED_LOOP_BYTES`]), so IRIX's `melf_findaddr` and `strcmp`
+    /// looking up a module's symbols passed for the idle loop, and a Fuel
+    /// stood five minutes at "The system is coming up."
+    only: Option<(u64, u64)>,
     pcs: [u64; PC_RING],
     pc_len: usize,
     pc_pos: usize,
@@ -271,6 +277,15 @@ pub struct IdleParkState {
     last_cycles: u64,
 }
 
+/// `LO-HI` in hex, the upper end excluded.
+fn parse_loop(text: &str) -> (u64, u64) {
+    let hex = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+    match text.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?))) {
+        Some((lo, hi)) if lo < hi => (lo, hi),
+        _ => panic!("IRIS_IDLE_LOOP={text:?}: want LO-HI in hex"),
+    }
+}
+
 /// What to do with the current sample window.
 pub enum IdleDecision {
     /// Keep executing: no idle cluster detected, or an interrupt is ready to
@@ -300,6 +315,7 @@ impl IdleParkState {
     pub fn new() -> Self {
         let warmup = iris_env::IDLE_WARMUP_SECS.get().map_or(PARK_WARMUP, Duration::from_secs);
         Self {
+            only: iris_env::IDLE_LOOP.get().map(|t| parse_loop(&t)),
             pcs: [0; PC_RING],
             pc_len: 0,
             pc_pos: 0,
@@ -430,7 +446,7 @@ impl IdleParkState {
             return None;
         }
         let (samples, distinct, users, (lo, hi)) = self.largest_cluster();
-        if users > PC_RING / 4 || samples < CLUSTER_MIN_SAMPLES || distinct < CLUSTER_MIN_DISTINCT {
+        if !self.may_idle(lo) || !self.may_idle(hi) || users > PC_RING / 4 || samples < CLUSTER_MIN_SAMPLES || distinct < CLUSTER_MIN_DISTINCT {
             return None;
         }
         let recent = (1..=RECENT_SAMPLES)
@@ -482,6 +498,11 @@ impl IdleParkState {
         self.known_len > 0
     }
 
+    /// Whether `pc` can be the idle loop: anywhere, unless `only` says where.
+    fn may_idle(&self, pc: u64) -> bool {
+        self.only.is_none_or(|(lo, hi)| (lo..hi).contains(&pc))
+    }
+
     fn knows(&self, pair: (u64, u64)) -> bool {
         self.known[..self.known_len].contains(&pair)
     }
@@ -530,7 +551,7 @@ impl IdleParkState {
     fn learn(&mut self, core: &MipsCore) {
         for k in 0..self.probe_sig_len {
             let pair = self.probe_sig[k];
-            if self.knows(pair) {
+            if self.knows(pair) || !(self.may_idle(pair.0) || self.may_idle(pair.1)) {
                 continue;
             }
             if self.known_len < KNOWN_PAIRS {
@@ -1001,6 +1022,19 @@ fn peer_slice_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_named_loop_is_idle() {
+        let mut s = super::IdleParkState::ready();
+        s.only = Some(super::parse_loop("c000000000265920-c000000000265f00"));
+        assert!(s.may_idle(0xc000_0000_0026_5abc));
+        assert!(!s.may_idle(0xc000_0000_0020_39cc));
+        s.pc_len = super::PC_RING;
+        for i in 0..super::PC_RING { s.pcs[i] = 0xc000_0000_0020_39cc + 4 * i as u64; }
+        assert!(s.idle_cluster().is_none());
+        for i in 0..super::PC_RING { s.pcs[i] = 0xc000_0000_0026_5abc + 4 * i as u64; }
+        assert!(s.idle_cluster().is_some());
+    }
+
     use super::*;
     use crate::mips_core::{MipsCore, PrivilegeMode, STATUS_IE, STATUS_IM_SHIFT};
 
