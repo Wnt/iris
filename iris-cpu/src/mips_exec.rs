@@ -8139,6 +8139,13 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 // (`CyclesPtr::retired`) leaves it out.
                 self.core.hot.parked_cycles = self.core.hot.parked_cycles.wrapping_add(delta);
             }
+            // kernel-hive: an idle guest gives the host its core back. A few
+            // microseconds of spin first, for a line that is just due.
+            #[cfg(all(feature = "idle-pause", not(feature = "ci_clock")))]
+            if elapsed_ns > 5_000 && self.core.parking.enabled() {
+                crate::idle_park::nap_in_wait(&mut self.core);
+                continue;
+            }
             std::hint::spin_loop();
         }
 

@@ -152,6 +152,24 @@ const PARK_WARMUP: Duration = Duration::from_secs(60);
 /// and a 4-CPU boot's rc phase took 88 s against 35 s.
 const SHARED_LOOP_BYTES: u64 = 2048;
 
+/// kernel-hive: one nap of a `WAIT` whose interrupts are enabled, for
+/// `MipsExecutor::exec_wait`. `WAIT` is the idle loop itself (IRIX on R5000),
+/// so there is nothing to learn first: sleep until a device or the timer
+/// raises a line, at most [`SLICE_NS`]. The caller looks at the pending word
+/// and moves `hot.cycles` on, as it does while it spins.
+pub fn nap_in_wait(core: &mut MipsCore) {
+    core.parking.register(core.cpu_id);
+    // As in `park`: announce, then look once more, so that no wake is lost.
+    announce_parked(core);
+    let word = core.hot.interrupts.load(Ordering::SeqCst);
+    if word & (HOST_PARK_BIT | crate::mips_exec::SOFT_RESET_BIT) == 0 && (core.cp0_cause | word as u32) & core.cp0_status & CAUSE_IP_MASK == 0 {
+        let t0 = Instant::now();
+        std::thread::park_timeout(Duration::from_nanos(SLICE_NS));
+        core.parking.stats.sleep_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    clear_parked(core);
+}
+
 fn announce_parked(core: &MipsCore) {
     core.parking.parked.fetch_or(Parking::bit(core.cpu_id), Ordering::SeqCst);
 }
