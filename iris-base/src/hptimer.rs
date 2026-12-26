@@ -416,6 +416,10 @@ impl Drop for TimerInner {
 
 /// The core loop tracking timeouts precisely.
 fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<AtomicBool>, waiter: &Waiter) {
+    // With no spin a deadline is met as late as the host wakes a sleeper,
+    // some 60 us on Linux, and a quiet machine costs next to nothing.
+    let spin = iris_env::TIMER_SPIN_US.get().map_or(SPIN_MARGIN, |us| Duration::from_micros(us as u64));
+    let threshold = if spin.is_zero() { Duration::ZERO } else { SPIN_THRESHOLD.max(spin) };
     loop {
         let now = Instant::now();
         let mut next_wakeup = None;
@@ -544,7 +548,7 @@ fn timer_thread_loop(inner: Arc<Mutex<TimerManagerInner>>, new_timer_added: Arc<
                 // a grid (Windows, 0.5 ms) may shorten the sleep to the grid
                 // point before the deadline and leave the rest to the spin
                 // (`Waiter::plan`), or ask for a spin outright.
-                let request = if delay > SPIN_THRESHOLD { waiter.plan(delay - SPIN_MARGIN) } else { Duration::ZERO };
+                let request = if delay > threshold { waiter.plan(delay - spin) } else { Duration::ZERO };
                 if !request.is_zero() {
                     waiter.wait(request);
                 } else {

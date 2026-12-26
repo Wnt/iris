@@ -276,9 +276,17 @@ pub struct Gbe {
     irq: std::sync::OnceLock<[crate::irq::IrqLine; 4]>,
     /// The annotated trace, shared with CRIME and its rendering engine.
     pub tr: Arc<O2Trace>,
+    /// Register writes that changed something, for the display (`changes`).
+    changed: std::sync::atomic::AtomicU64,
 }
 
 impl Gbe {
+    /// Counts up whenever a write changes a register: the cursor, a colour
+    /// map, the mode.
+    pub fn changes(&self) -> u64 {
+        self.changed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Wire the vertical-timing interrupts into CRIME.
     pub fn connect_irq(&self, crime: Arc<dyn crate::irq::InterruptController>) {
         let _ = self.irq.set(std::array::from_fn(|n| crate::irq::IrqLine::new(crime.clone(), 16 + n as u32)));
@@ -348,7 +356,7 @@ impl Gbe {
         // GPIO pins unconfigured (inputs), chip id 1.
         r[(CTRLSTAT / 4) as usize] = 0x03ff_ffc1;
         r[(VT_XY / 4) as usize] = VT_FREEZE;
-        Self { s: Mutex::new(GbeState { r, t0: 0, reads: 0, vb: None, pending: Vec::new(), track: Default::default(), panel: crate::panel::Panel::from_env() }), now, probe: Mutex::new((None, String::new())), irq: std::sync::OnceLock::new(), tr: Arc::new(O2Trace::default()) }
+        Self { s: Mutex::new(GbeState { r, t0: 0, reads: 0, vb: None, pending: Vec::new(), track: Default::default(), panel: crate::panel::Panel::from_env() }), now, probe: Mutex::new((None, String::new())), irq: std::sync::OnceLock::new(), tr: Arc::new(O2Trace::default()), changed: Default::default() }
     }
 
     fn now(&self) -> u64 {
@@ -480,6 +488,9 @@ impl Gbe {
             s.reads = 0;
         }
         let glyph_changed = (CRS_GLYPH..CRS_GLYPH + 256).contains(&off) && s.r[i] != val;
+        if s.r[i] != val {
+            self.changed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         s.r[i] = val;
         if off == I2CFP {
             if let Some(p) = &mut s.panel {

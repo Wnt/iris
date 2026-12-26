@@ -24,6 +24,7 @@ vars! {
     Flag IDLE = "IRIS_IDLE", Idle, true, "Park a CPU that spins in the guest's idle loop (0: never park; also `[debug] no_idle`, monitor `idle`)";
     Int IDLE_SLICE_US = "IRIS_IDLE_SLICE_US", Idle, "Park length when every CPU idles, in us";
     Int IDLE_PEER_US = "IRIS_IDLE_PEER_US", Idle, "Park length while another CPU runs, in us";
+    Int TIMER_SPIN_US = "IRIS_TIMER_SPIN_US", Idle, "How long the timer thread spins before a deadline, in us (default 50; 0: only sleep)";
     Int IDLE_WARMUP_SECS = "IRIS_IDLE_WARMUP_SECS", Idle, "Seconds of boot before idle loops are learned";
 
     // ---- Memory ----

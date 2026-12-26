@@ -842,7 +842,16 @@ pub struct O2Display {
     irq_lines: Mutex<[Option<u32>; 4]>,
     /// The machine is stopped: the guest's state is left alone.
     paused: Arc<AtomicBool>,
+    /// What the rendering engine and GBE's registers had seen at the last
+    /// frame, and the frames since either moved or the picture changed.
+    seen: std::sync::atomic::AtomicU64,
+    quiet: std::sync::atomic::AtomicU32,
 }
+
+/// Frames looked at in full rate after the last change, and after that one
+/// in how many (six: 10 Hz, for what the CPU itself draws in RAM).
+const QUIET_AFTER: u32 = 4;
+const QUIET_EVERY: u32 = 6;
 
 /// The scan-out's side of the screen.
 struct Scan {
@@ -865,17 +874,29 @@ impl O2Display {
             scan: Mutex::new(Scan { window: bus.ram.window(), size: (0, 0), memo: Default::default(), black: false }),
             bus,
             status,
+            seen: Default::default(),
+            quiet: Default::default(),
         }
     }
 }
 
 impl crate::display::Head for O2Display {
-    /// GBE scans RAM the CPU and the rendering engine write with no mark
-    /// the display could test, so every frame is looked at while someone
-    /// watches: the scan-out finds what changed (`compose` answers
-    /// `Unchanged` when nothing did). Headless, nothing would see it.
+    /// GBE scans RAM the CPU and the rendering engine write. The engine and
+    /// GBE's own registers say when they changed something; the CPU's writes
+    /// leave no mark, so a quiet screen is still looked at a few times a
+    /// second, and at full rate again once `compose` finds a change.
+    /// Headless, nothing would see it.
     fn changed(&self) -> bool {
-        self.head.watched()
+        if !self.head.watched() {
+            return false;
+        }
+        let now = self.bus.crime.re.drawn.load(Ordering::Relaxed).wrapping_add(self.bus.gbe.changes() << 32);
+        if self.seen.swap(now, Ordering::Relaxed) != now {
+            self.quiet.store(0, Ordering::Relaxed);
+            return true;
+        }
+        let n = self.quiet.fetch_add(1, Ordering::Relaxed);
+        n < QUIET_AFTER || n % QUIET_EVERY == 0
     }
 
     /// The frame rate is the guest's: GBE's frame size at its dot clock.
@@ -945,6 +966,9 @@ impl crate::display::Head for O2Display {
         screen.width = w;
         screen.height = h;
         *size = (w, h);
+        if new {
+            self.quiet.store(0, Ordering::Relaxed);
+        }
         if new { crate::display::Composed::Frame } else { crate::display::Composed::Unchanged }
     }
 }
