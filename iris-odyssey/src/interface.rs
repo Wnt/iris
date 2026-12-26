@@ -66,6 +66,10 @@ pub(super) struct HostInterface {
     /// (set by the bus path before `write`). A flip latches only once the
     /// raster unit's submissions cover the stores before its arm.
     pub swap_after: u64,
+    /// Retraces from one latch to the next, at least (IRIS_VPRO_SWAP_INTERVAL),
+    /// and those seen since the last. Host pacing, so not in snapshots.
+    pub swap_interval: u32,
+    pub retraces_since_latch: u32,
     pub stream_pos: u64,
     pub swap_pending: u32,
     pub swap_control: u32,
@@ -106,6 +110,8 @@ impl Default for HostInterface {
             route_vectors: 0,
             swap_arm: 0,
             swap_after: 0,
+            swap_interval: iris_env::VPRO_SWAP_INTERVAL.get().map_or(1, |n| n.clamp(1, 60) as u32),
+            retraces_since_latch: u32::MAX,
             stream_pos: 0,
             swap_pending: 0,
             swap_control: 0,
@@ -149,9 +155,15 @@ impl HostInterface {
     /// submitted stays armed for a later retrace, so the buffer it shows
     /// holds the drawing issued before it.
     pub fn retrace(&mut self, covered: u64) -> bool {
-        let ready = self.swap_after <= covered;
+        // At most one latch every `swap_interval` retraces. A swap that comes
+        // early stays armed, so the guest waits for it as for the retrace.
+        self.retraces_since_latch = self.retraces_since_latch.saturating_add(1);
+        let ready = self.swap_after <= covered && self.retraces_since_latch >= self.swap_interval;
         let flips = if ready { self.swap_arm } else { 0 };
 
+        if flips != 0 || (ready && (self.swap_set != 0 || self.swap_clear != 0)) {
+            self.retraces_since_latch = 0;
+        }
         if ready && (self.swap_set != 0 || self.swap_clear != 0) {
             self.displayed_buffer = (self.displayed_buffer | self.swap_set) & !self.swap_clear;
             self.swap_set = 0;

@@ -86,6 +86,7 @@ vars! {
     // ---- VPro ----
     Text VPRO_BACKEND = "IRIS_VPRO_BACKEND", Vpro, "`inline`: draw on the front-end thread, no raster threads";
     Text VPRO_SHADER = "IRIS_VPRO_SHADER", Vpro, "`inline`: shade on the raster thread, no shader workers";
+    Int VPRO_SWAP_INTERVAL = "IRIS_VPRO_SWAP_INTERVAL", Vpro, "Latch buffer swaps at every Nth retrace at most: 2 holds 3D at half the display rate (default 1)";
     Flag VPRO_BIN_EDGES = "IRIS_VPRO_BIN_EDGES", Vpro, true, "GPU unit: test triangle edges per tile when binning (0: boxes only)";
     Flag VPRO_TILE_CACHE = "IRIS_VPRO_TILE_CACHE", Vpro, false, "GPU unit: cache tiles in workgroup memory";
     Flag VPRO_TRACE_WAITS = "IRIS_VPRO_TRACE_WAITS", Vpro, false, "GPU unit: count what made the CPU wait or flush";

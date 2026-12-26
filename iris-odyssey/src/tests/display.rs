@@ -133,6 +133,25 @@ fn a_retrace_interrupts_on_its_own_vector_once_routed() {
     assert_eq!(rec.events(RETRACE_VECTOR), [true, true], "every retrace, armed or not");
 }
 
+/// IRIS_VPRO_SWAP_INTERVAL holds back an early swap; the retrace interrupt
+/// keeps its rate.
+#[test]
+fn a_swap_interval_holds_an_early_swap_for_a_later_retrace() {
+    const ARM_BIT: u32 = 0x0100_0000;
+    let (mut s, rec) = board("v12");
+    s.front.lock().swap_interval = 2;
+    route_to_heart(&mut s);
+    reg_write(&mut s, swap::ARM, ARM_BIT);
+    retrace(&mut s);
+    assert_eq!(reg_read(&mut s, swap::ARM), 0, "the first swap waits for nothing");
+    reg_write(&mut s, swap::ARM, ARM_BIT);
+    retrace(&mut s);
+    assert_eq!(reg_read(&mut s, swap::ARM), ARM_BIT, "one retrace later is early");
+    retrace(&mut s);
+    assert_eq!(reg_read(&mut s, swap::ARM), 0);
+    assert_eq!(rec.events(RETRACE_VECTOR).len(), 3);
+}
+
 /// The arm is a toggle mask latched at the retrace: the window-24 bit
 /// flips bit 24 of the displayed-buffer status, a second swap flips it
 /// back, and a two-window mask flips both. A retrace with nothing armed
