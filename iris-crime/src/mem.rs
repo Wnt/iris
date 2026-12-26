@@ -133,7 +133,12 @@ pub enum Decode {
 /// What a bus made by [`O2Memory`] alone answers where no memory is: reads
 /// as zero, writes as a bus error, as the O2's bus does. A machine replaces
 /// it with its own, which also logs.
-struct NoMemory;
+///
+/// kernel-hive: one byte, never zero-sized. The decode table tells devices
+/// apart by address alone, and an `Arc` of a zero-sized type points at the
+/// end of its allocation, which can be the start of a `BankView`: RAM then
+/// answered as no memory, and about one cold start in ten hung in the PROM.
+struct NoMemory(#[allow(dead_code)] u8);
 
 impl BusDevice for NoMemory {
     fn read8(&self, _: u64) -> BusRead8 { BusRead8::ok(0) }
@@ -228,7 +233,7 @@ impl O2Memory {
             total += size[i] as usize;
         }
         let phys = Physical::new(banks);
-        phys.set_default(Arc::new(NoMemory), "no memory");
+        phys.set_default(Arc::new(NoMemory(0)), "no memory");
         let m = Self {
             phys,
             size,
