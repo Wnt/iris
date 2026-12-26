@@ -442,6 +442,9 @@ impl IdleParkState {
     /// handler batch made every clock tick flip it, and the other CPUs,
     /// seeing a peer running, cut their parks to the short peer slice.
     fn idle_cluster(&self) -> Option<((u64, u64), bool)> {
+        if let Some(named) = self.only {
+            return self.in_named_loop(named).then_some((named, true));
+        }
         if self.pc_len < PC_RING {
             return None;
         }
@@ -469,6 +472,10 @@ impl IdleParkState {
     /// ordinary test ([`IdleParkState::probe_done`] says when to stop). A run
     /// that found no idle loop backs off [`PROBE_BACKOFF`] compiled batches.
     pub fn wants_probe(&mut self) -> bool {
+        // A named loop needs no search: `in_named_loop` reads region exits too.
+        if self.only.is_some() {
+            return false;
+        }
         if self.probe_backoff > 0 {
             self.probe_backoff -= 1;
             return false;
@@ -495,7 +502,20 @@ impl IdleParkState {
     /// Whether this CPU has learned a compiled signature of its idle loop,
     /// so the batches after a park can run compiled.
     pub fn knows_compiled_idle(&self) -> bool {
-        self.known_len > 0
+        self.known_len > 0 || self.only.is_some()
+    }
+
+    /// kernel-hive: whether the newest samples are the named idle loop. There
+    /// is nothing to recognise, so they need not fill the ring: it took 3 ms
+    /// after every clock tick, a third of a core on an idle Octane. A region
+    /// exit in a helper counts by its return address. A sample taken as the
+    /// loop leaves for new work costs that work one tick at most.
+    fn in_named_loop(&self, (lo, hi): (u64, u64)) -> bool {
+        self.pc_len >= RECENT_SAMPLES
+            && (1..=RECENT_SAMPLES).all(|k| {
+                let i = (self.pc_pos + PC_RING - k) % PC_RING;
+                !self.user[i] && ((lo..hi).contains(&self.pcs[i]) || (lo..hi).contains(&self.ras[i]))
+            })
     }
 
     /// Whether `pc` can be the idle loop: anywhere, unless `only` says where.
@@ -1028,11 +1048,19 @@ mod tests {
         s.only = Some(super::parse_loop("c000000000265920-c000000000265f00"));
         assert!(s.may_idle(0xc000_0000_0026_5abc));
         assert!(!s.may_idle(0xc000_0000_0020_39cc));
-        s.pc_len = super::PC_RING;
-        for i in 0..super::PC_RING { s.pcs[i] = 0xc000_0000_0020_39cc + 4 * i as u64; }
+        // Three samples decide, by PC or by return address.
+        s.pc_len = super::RECENT_SAMPLES;
+        s.pc_pos = super::RECENT_SAMPLES;
+        for i in 0..super::RECENT_SAMPLES { s.pcs[i] = 0xc000_0000_0020_39cc; }
         assert!(s.idle_cluster().is_none());
-        for i in 0..super::PC_RING { s.pcs[i] = 0xc000_0000_0026_5abc + 4 * i as u64; }
+        s.pcs[0] = 0xc000_0000_0026_5abc;
+        s.pcs[1] = 0xc000_0000_0026_5abc;
+        assert!(s.idle_cluster().is_none());
+        s.ras[2] = 0xc000_0000_0026_5abc;
         assert!(s.idle_cluster().is_some());
+        s.user[2] = true;
+        assert!(s.idle_cluster().is_none());
+        assert!(!s.wants_probe() && s.knows_compiled_idle());
     }
 
     use super::*;
