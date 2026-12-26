@@ -291,6 +291,14 @@ pub fn caps_fragment() -> &'static str {
 /// mutex): an `OK` means the state change has completed, which is what
 /// `reset-tile.sh` and `mame_sock.rs` both assume.
 pub fn dispatch(m: &mut dyn Workstation, verb: &str, rest: &str) -> Reply {
+    // The `machine-events` thread carries out the guest's own hard resets
+    // under the machine's slot lock, and a PROM asks for one early in a cold
+    // boot. Without the lock here that reset restarted the devices half way
+    // through a restore ("RAD1 loaded while its timers run", a black screen).
+    // With it the reset runs before the restore, or is dropped after it as
+    // no longer current (`MachineEventQueue::is_current`).
+    let slot = m.machine_slot();
+    let _guard = matches!(verb, "SAVEST" | "LOADST" | "RESET").then(|| slot.lock());
     match verb {
         "SAVEST" => do_savest(m, rest.trim()),
         "LOADST" => do_loadst(m, rest.trim()),
