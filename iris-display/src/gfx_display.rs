@@ -69,6 +69,11 @@ pub trait GfxDisplay: Send + Sync {
     /// board's registers (not the last composed frame).
     fn hw_cursor(&self) -> Option<HwCursor> { None }
 
+    /// kernel-hive: the cursor's place and what its changes say about its
+    /// hotspot, read together. Unlike [`hw_cursor`](Self::hw_cursor) it
+    /// answers while the cursor is switched off, as X does to change it.
+    fn cursor_track(&self) -> Option<CursorTrack> { None }
+
     /// The host GPU the board draws or composes on, when it uses one: a wgpu
     /// window renderer presents on the same device, so a frame composed there
     /// need not come back to the CPU.
@@ -167,6 +172,54 @@ impl HwCursor {
         // FNV-1a over the mask words.
         self.mask.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &m| (h ^ m).wrapping_mul(0x100_0000_01b3))
             ^ self.size as u64
+    }
+}
+
+/// kernel-hive: a board's cursor registers followed for the hotspot.
+///
+/// X places the glyph at `pointer - hotspot`, so the first position write
+/// after a new glyph moves the cursor by the difference between the two
+/// hotspots while the pointer stands still. A board calls [`glyph`](Self::glyph)
+/// where the guest writes a glyph and [`place`](Self::place) where it writes
+/// the position; the steps are booked there, where they can't be taken for
+/// motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorTrack {
+    /// Glyph top-left in display coordinates.
+    pub x: i32,
+    pub y: i32,
+    /// Counts the glyph changes booked.
+    pub seq: u32,
+    /// Sum of the steps the changes caused.
+    pub dx: i32,
+    pub dy: i32,
+    /// Key of the glyph the last booked change put up.
+    pub picture: u64,
+    /// Moves when a restore replaced the registers under the reader.
+    pub epoch: u32,
+    pending: Option<(i32, i32)>,
+}
+
+impl CursorTrack {
+    /// The glyph is changing. It is many writes; only the first saw the old place.
+    pub fn glyph(&mut self) {
+        self.pending.get_or_insert((self.x, self.y));
+    }
+
+    /// The position was written. `picture` is asked for only after a glyph change.
+    pub fn place(&mut self, x: i32, y: i32, picture: impl FnOnce() -> u64) {
+        (self.x, self.y) = (x, y);
+        if let Some((x0, y0)) = self.pending.take() {
+            self.dx += x - x0;
+            self.dy += y - y0;
+            self.picture = picture();
+            self.seq = self.seq.wrapping_add(1);
+        }
+    }
+
+    /// The registers were replaced wholesale: start over from this glyph.
+    pub fn restored(&mut self, x: i32, y: i32, picture: u64) {
+        *self = Self { x, y, picture, epoch: self.epoch.wrapping_add(1), ..Self::default() };
     }
 }
 
@@ -462,4 +515,25 @@ pub enum RasterUnit {
     /// CPU when it cannot run them; everything else, the standalone emulator
     /// included, reads this as `cpu`.
     Auto,
+}
+
+#[cfg(test)]
+mod cursor_track_tests {
+    use super::CursorTrack;
+
+    #[test]
+    fn a_new_glyph_books_its_hotspot_and_motion_does_not() {
+        let mut c = CursorTrack::default();
+        c.restored(500, 400, 7);
+        c.place(530, 410, || unreachable!());
+        assert_eq!((c.seq, c.dx, c.dy), (0, 0, 0));
+        c.glyph();
+        c.glyph();
+        c.place(515, 396, || 8);
+        assert_eq!((c.seq, c.dx, c.dy, c.picture), (1, -15, -14, 8));
+        c.place(600, 300, || unreachable!());
+        c.glyph();
+        c.place(615, 314, || 7);
+        assert_eq!((c.seq, c.dx, c.dy, c.picture), (2, 0, 0, 7));
+    }
 }

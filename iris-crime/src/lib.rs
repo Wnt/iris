@@ -19,6 +19,7 @@ pub mod addr;
 /// MACE's microsecond counter, which CRIME's own time is counted from.
 pub mod ust;
 pub mod gbe;
+pub mod panel;
 pub mod gfx;
 pub mod mem;
 pub mod re;

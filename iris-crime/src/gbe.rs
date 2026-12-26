@@ -104,6 +104,10 @@ struct GbeState {
     /// Shadow writes waiting for vertical blanking: (live offset, value,
     /// frame number when written).
     pending: Vec<(u32, u32, u64)>,
+    /// kernel-hive: the cursor followed for its hotspot.
+    track: iris_display::gfx_display::CursorTrack,
+    /// kernel-hive: the flat panel on the second I2C port.
+    panel: Option<crate::panel::Panel>,
 }
 
 /// How one mode-table entry's pixels become colours on the screen.
@@ -344,7 +348,7 @@ impl Gbe {
         // GPIO pins unconfigured (inputs), chip id 1.
         r[(CTRLSTAT / 4) as usize] = 0x03ff_ffc1;
         r[(VT_XY / 4) as usize] = VT_FREEZE;
-        Self { s: Mutex::new(GbeState { r, t0: 0, reads: 0, vb: None, pending: Vec::new() }), now, probe: Mutex::new((None, String::new())), irq: std::sync::OnceLock::new(), tr: Arc::new(O2Trace::default()) }
+        Self { s: Mutex::new(GbeState { r, t0: 0, reads: 0, vb: None, pending: Vec::new(), track: Default::default(), panel: crate::panel::Panel::from_env() }), now, probe: Mutex::new((None, String::new())), irq: std::sync::OnceLock::new(), tr: Arc::new(O2Trace::default()) }
     }
 
     fn now(&self) -> u64 {
@@ -440,6 +444,10 @@ impl Gbe {
                 (v & !0x1f) | 1 | strap
             }
             // Inverted I2C with nothing on the bus: the lines read as driven.
+            I2CFP if s.panel.is_some() => {
+                let v = Self::get(&s.r, off);
+                s.panel.as_ref().map_or(v, |p| p.read(v))
+            }
             I2C | I2CFP => Self::get(&s.r, off) & 3,
             DEVICE_ID => 0x666,
             VT_XY => self.beam(&mut s),
@@ -471,7 +479,20 @@ impl Gbe {
             s.t0 = self.now();
             s.reads = 0;
         }
+        let glyph_changed = (CRS_GLYPH..CRS_GLYPH + 256).contains(&off) && s.r[i] != val;
         s.r[i] = val;
+        if off == I2CFP {
+            if let Some(p) = &mut s.panel {
+                p.write(val);
+            }
+        }
+        if glyph_changed {
+            s.track.glyph();
+        } else if off == CRS_POS {
+            let (x, y) = Self::cursor_xy(val);
+            let GbeState { r, track, .. } = &mut *s;
+            track.place(x, y, || Self::glyph_key(r));
+        }
         // The hardware copies each DMA control's shadow into the live
         // register at the start of vertical blanking, so until then the live
         // one still reads what it held. IRIX depends on that: its mode set
@@ -583,6 +604,16 @@ impl Gbe {
     fn cursor_xy(crs: u32) -> (i32, i32) {
         let sext12 = |v: u32| ((v & 0xfff) as i32) << 20 >> 20;
         (sext12(crs), sext12(crs >> 16))
+    }
+
+    /// A key that tells cursor glyphs apart (FNV-1a over the glyph's words).
+    fn glyph_key(r: &[u32]) -> u64 {
+        (0..64).fold(0xcbf2_9ce4_8422_2325, |h, i| (h ^ Self::get(r, CRS_GLYPH + 4 * i) as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// kernel-hive: the cursor's place and its booked glyph changes.
+    pub fn cursor_track(&self) -> iris_display::gfx_display::CursorTrack {
+        self.s.lock().unwrap().track
     }
 
     /// The hardware cursor when enabled: its glyph's top-left on screen and
@@ -1226,6 +1257,9 @@ impl Saveable for Gbe {
         if let Some(r) = get_field(v, "regs") {
             load_u32_slice(r, &mut s.r);
         }
+        let (x, y) = Self::cursor_xy(Self::get(&s.r, CRS_POS));
+        let key = Self::glyph_key(&s.r);
+        s.track.restored(x, y, key);
         let u = |k: &str| get_field(v, k).and_then(toml_u64).unwrap_or(0);
         s.t0 = u("t0");
         s.reads = u("reads");

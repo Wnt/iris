@@ -110,7 +110,8 @@ use crate::machine::Machine;
 use crate::dev::ps2::Ps2Controller;
 use crate::dev::ng1::rex3::Rex3;
 use crate::workstation::Workstation;
-use crate::dev::ng1::vc2::{CursorSwaps, VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_Y_LOC};
+use crate::dev::ng1::vc2::{VC2_REG_CURRENT_CURSOR_X, VC2_REG_CURSOR_Y_LOC};
+use crate::gfx_display::{CursorTrack, GfxDisplay};
 
 pub const PROTO_ID: &str = "mamectl/1";
 
@@ -335,8 +336,8 @@ struct HotSpot {
 }
 
 impl HotSpot {
-    /// Take in what the VC2 has booked; true when something changed.
-    fn follow(&mut self, s: &CursorSwaps) -> bool {
+    /// Take in what the board has booked; true when something changed.
+    fn follow(&mut self, s: &CursorTrack) -> bool {
         if self.epoch != Some(s.epoch) {
             // A restore, or the first look: whatever is up now is the arrow.
             *self = HotSpot { epoch: Some(s.epoch), arrow: s.picture, ..HotSpot::default() };
@@ -457,6 +458,8 @@ struct Shared {
     surf_h: i32,
     ps2: Arc<Ps2Controller>,
     rex3: Option<Arc<Rex3>>,
+    /// The first head, for boards other than Newport.
+    display: Option<Arc<dyn GfxDisplay>>,
     /// Last known `Rex3Screen::cursor_x_adjust` — the VT-timing X correction
     /// the compositor adds when it draws the glyph (`compositor.rs:128`).
     /// Cached, never re-read as 0: a `try_lock` that loses to a compose pass
@@ -547,6 +550,9 @@ pub unsafe fn start_server(
     let ps2 = (*machine_ptr).get_ps2();
     let rex3 = (*machine_ptr).as_any_mut().downcast_mut::<Machine>().and_then(|m| m.get_rex3());
 
+    let display = (*machine_ptr).get_display();
+    let has_cursor = rex3.is_some() || display.as_ref().is_some_and(|d| d.cursor_track().is_some());
+
     // Clamp surface: IRIS_CTL_SCREEN wins, else the VC2-decoded geometry, else
     // the Indy's 1280x1024 default until the guest programs the timings.
     let (mut w, mut h) = (1280i32, 1024i32);
@@ -572,7 +578,7 @@ pub unsafe fn start_server(
     }
 
     let mut caps = String::from("kbd,ptr,relatch");
-    if rex3.is_some() {
+    if has_cursor {
         caps.push_str(",movea,cur");
     }
     // The reset plane rides this same socket, so it must ride this same banner:
@@ -597,6 +603,7 @@ pub unsafe fn start_server(
         surf_h: h,
         ps2,
         rex3,
+        display,
         x_adjust: AtomicI32::new(x_adjust),
         inq: Mutex::new(VecDeque::new()),
         conns: Mutex::new(Vec::new()),
@@ -814,10 +821,21 @@ impl Engine {
     /// pointer and not the corner of the picture. The registers and the booked
     /// changes are read under one lock, so they always belong together.
     fn reading(&mut self) -> Option<(i32, i32)> {
-        let r = self.shared.rex3.as_ref()?;
+        let Some(r) = self.shared.rex3.as_ref() else {
+            // Boards that follow their own cursor registers (GBE): these hold
+            // the glyph's top-left itself, so there is nothing to calibrate.
+            let t = self.shared.display.as_ref()?.cursor_track()?;
+            if self.hot.follow(&t) {
+                self.shared.trace(&format!("HOT {},{} swap={}", self.hot.x, self.hot.y, self.hot.seq));
+            }
+            return Some((t.x + self.hot.x, t.y + self.hot.y));
+        };
         let (rx, ry) = {
             let vc2 = r.vc2.lock();
-            if self.hot.follow(&vc2.swaps) {
+            let s = &vc2.swaps;
+            let mut t = CursorTrack::default();
+            (t.seq, t.dx, t.dy, t.picture, t.epoch) = (s.seq, s.dx, s.dy, s.picture, s.epoch);
+            if self.hot.follow(&t) {
                 self.shared.trace(&format!(
                     "HOT {},{} swap={} gap_us={}",
                     self.hot.x,
@@ -968,11 +986,11 @@ impl Engine {
                         .shared
                         .reply_err(&ack, "mouseoff", "guest AUX port disabled");
                 }
-                if self.shared.rex3.is_none() {
+                if self.reading().is_none() {
                     return self.shared.reply_err(
                         &ack,
                         "nocursor",
-                        "no REX3: MOVEA needs the VC2 cursor",
+                        "MOVEA needs a board that reports its cursor",
                     );
                 }
                 let (tx, ty) = self.clamp_target(x, y);

@@ -965,6 +965,9 @@ impl crate::gfx_display::GfxDisplay for O2Display {
         let (x, y, mask) = self.bus.gbe.cursor()?;
         Some(crate::gfx_display::HwCursor { x, y, size: 32, mask })
     }
+    fn cursor_track(&self) -> Option<crate::gfx_display::CursorTrack> {
+        Some(self.bus.gbe.cursor_track())
+    }
 }
 
 /// Where the CPU was at the end of its last batch, and how many batches it
