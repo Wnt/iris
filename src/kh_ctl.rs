@@ -145,8 +145,8 @@ struct BinaryId {
 }
 
 fn binary_id() -> Result<BinaryId, String> {
-    let path = std::fs::read_link("/proc/self/exe")
-        .map_err(|e| format!("readlink /proc/self/exe: {}", e))?;
+    let path = std::env::current_exe()
+        .map_err(|e| format!("path of this executable: {}", e))?;
     // A REPLACED binary reads back as "<path> (deleted)"; keep the raw string
     // so a mismatch says which one it was (DEBRIDGE-HANDOVER §Lessons 7).
     let disp = path.to_string_lossy().to_string();
