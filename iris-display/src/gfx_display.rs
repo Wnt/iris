@@ -217,6 +217,15 @@ impl CursorTrack {
         }
     }
 
+    /// A new picture is up, and the place moved by its hotspot's step. For
+    /// boards that are given the place first and the glyph after it.
+    pub fn book(&mut self, dx: i32, dy: i32, picture: u64) {
+        self.dx += dx;
+        self.dy += dy;
+        self.picture = picture;
+        self.seq = self.seq.wrapping_add(1);
+    }
+
     /// The registers were replaced wholesale: start over from this glyph.
     pub fn restored(&mut self, x: i32, y: i32, picture: u64) {
         *self = Self { x, y, picture, epoch: self.epoch.wrapping_add(1), ..Self::default() };

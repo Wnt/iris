@@ -368,6 +368,55 @@ const CURSOR_CONTROL_REG: usize = 0x1D;
 const MAIN_WID_FRAME_REG: usize = 4;
 const OVERLAY_WID_FRAME_REG: usize = 5;
 
+/// kernel-hive: the cursor followed for its hotspot. IRIX's X server for this
+/// board changes a cursor in this order: the place with the new hotspot (X,
+/// then Y), cursor off, the glyph, cursor on. So the step a new picture caused
+/// is the last place's, and it is booked when the cursor comes back on with
+/// another picture. Kept beside the board's state, not in it: snapshots stay
+/// the size they are.
+#[derive(Clone, Copy, Default)]
+pub struct CursorFollow {
+    pub track: iris_display::gfx_display::CursorTrack,
+    axes: u8,
+    /// The step of the last place written.
+    last: (i32, i32),
+    /// `last` when the cursor went off.
+    off: Option<(i32, i32)>,
+    key: u64,
+}
+
+impl CursorFollow {
+    fn axis(&mut self, y_axis: bool, x: i32, y: i32) {
+        self.axes |= 1 << y_axis as u8;
+        if self.axes == 3 {
+            self.axes = 0;
+            self.last = (x - self.track.x, y - self.track.y);
+            self.track.place(x, y, || 0);
+        }
+    }
+
+    fn shown(&mut self, on: bool, key: impl FnOnce() -> u64) {
+        if !on {
+            self.off.get_or_insert(self.last);
+        } else if let Some((dx, dy)) = self.off.take() {
+            let key = key();
+            if key != self.key {
+                self.key = key;
+                self.track.book(dx, dy, key);
+                self.last = (0, 0);
+            }
+        }
+    }
+
+    pub fn restored(&mut self, vc3: &Vc3) {
+        let (x, y) = vc3.cursor_place();
+        let key = vc3.cursor_key();
+        let mut track = self.track;
+        track.restored(x, y, key);
+        *self = Self { track, key, ..Self::default() };
+    }
+}
+
 #[repr(C)]
 pub struct Vc3 {
     index: u32,
@@ -399,6 +448,34 @@ impl Vc3 {
             size,
             self.regs[CURSOR_GLYPH_REG] as usize,
         ))
+    }
+
+    /// kernel-hive: the cursor's place, shown or not.
+    pub fn cursor_place(&self) -> (i32, i32) {
+        (self.regs[CURSOR_X_REG] as i32 - 31, self.regs[CURSOR_Y_REG] as i32 - 31)
+    }
+
+    /// kernel-hive: a key that tells cursor glyphs apart (FNV-1a over the
+    /// glyph's words; the hidden half of a 32x32 one is not part of it).
+    pub fn cursor_key(&self) -> u64 {
+        let words = if self.regs[CURSOR_CONTROL_REG] & 8 != 0 { 512 } else { 128 };
+        let at = self.regs[CURSOR_GLYPH_REG] as usize;
+        (0..words).fold(0xcbf2_9ce4_8422_2325, |h, i| (h ^ self.sram[(at + i) & 0x7FFF] as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// kernel-hive: what a write said about the cursor.
+    pub fn follow_cursor(&self, t: Txn, f: &mut CursorFollow) {
+        if t.crs > 1 || (t.crs == 0 && t.width == 1) {
+            return;
+        }
+        match self.index as usize {
+            reg @ (CURSOR_X_REG | CURSOR_Y_REG) => {
+                let (x, y) = self.cursor_place();
+                f.axis(reg == CURSOR_Y_REG, x, y);
+            }
+            CURSOR_CONTROL_REG => f.shown(self.regs[CURSOR_CONTROL_REG] & 3 == 3, || self.cursor_key()),
+            _ => {}
+        }
     }
 
     /// Visible display size from the video timing tables (register 0 points
@@ -676,5 +753,24 @@ mod tests {
         assert_eq!((t.h_total, t.v_total, t.pixel_clock_hz, t.vblank_lines, t.fields), (1680, 1064, 107_250_000, 40, 2));
         assert_eq!(t.refresh_mhz(), 59_999);
         assert_eq!(t.field_period_ns(), 8_333_426);
+    }
+
+    #[test]
+    fn a_new_cursor_books_the_step_of_the_place_before_it() {
+        let mut f = CursorFollow::default();
+        let place = |f: &mut CursorFollow, x, y| { f.axis(false, x, f.track.y); f.axis(true, x, y) };
+        place(&mut f, 500, 400);
+        f.shown(false, || unreachable!());
+        f.shown(true, || 7);
+        let first = f.track;
+        place(&mut f, 530, 410); // motion
+        place(&mut f, 523, 403); // the same pointer, a hotspot of 7,7
+        f.shown(false, || unreachable!());
+        f.shown(true, || 8);
+        assert_eq!((f.track.seq - first.seq, f.track.dx - first.dx, f.track.dy - first.dy, f.track.picture), (1, -7, -7, 8));
+        place(&mut f, 600, 300); // motion, then the same picture again
+        f.shown(false, || unreachable!());
+        f.shown(true, || 8);
+        assert_eq!(f.track.seq - first.seq, 1);
     }
 }

@@ -467,6 +467,8 @@ pub struct Mgras {
     #[cfg(feature = "wgpu")]
     gpu_device: Option<Arc<iris_display::wgpu::Gpu>>,
     status: Arc<crate::status::MachineStatus>,
+    /// kernel-hive: the cursor followed for its hotspot; written under `front_lock`.
+    cursor: SpinLock<dcb::CursorFollow>,
     /// Annotated trace (`mgras trace`); `trace_mask` gates the hot paths.
     trace: SpinLock<debug::MgrasTrace>,
     trace_mask: AtomicU32,
@@ -720,6 +722,7 @@ impl Mgras {
             addr_of_mut!((*p).timing_stale).write(AtomicBool::new(true));
             addr_of_mut!((*p).scan).write(Mutex::new(disp::Scan::new()));
             addr_of_mut!((*p).status).write(status);
+            addr_of_mut!((*p).cursor).write(SpinLock::new(dcb::CursorFollow::default()));
             addr_of_mut!((*p).trace).write(SpinLock::new(debug::MgrasTrace::new(["hq", "rss", "cpu"], 2)));
             a.assume_init()
         };
@@ -863,6 +866,7 @@ impl Mgras {
             unsafe {
                 std::ptr::copy_nonoverlapping(front.as_ptr(), self.front.get().cast::<u8>(), front.len());
             }
+            self.cursor.lock().restored(&self.front_view().dcb.vc3);
         }
         unsafe { &mut *self.eng.get() }.apply_snapshot(hq);
         let planes = unsafe { &mut *self.planes.get() };
@@ -1764,7 +1768,12 @@ impl Mgras {
             0x80000..=0xFFFFF => self.note(format!("fast-path command window write at {off:#x}")),
             _ => {
                 let mut f = self.front();
-                if f.write(off, bits, val, &self.flags) {
+                let vc3 = (0x60000..=0x67FFF).contains(&off).then(|| dcb::Txn::decode(off)).filter(|t| t.dev == dcb::DEV_VC3);
+                let changed = f.write(off, bits, val, &self.flags);
+                if let Some(t) = vc3 {
+                    f.dcb.vc3.follow_cursor(t, &mut self.cursor.lock());
+                }
+                if changed {
                     self.head.damage();
                     // The display bus: the timing tables or the pixel
                     // clock may be among what changed (`vblank_start`).
@@ -2117,6 +2126,9 @@ impl crate::gfx_display::GfxDisplay for Mgras {
     #[cfg(feature = "wgpu")]
     fn gpu(&self) -> Option<Arc<iris_display::wgpu::Gpu>> { self.gpu_device.clone() }
     fn cycles(&self) -> crate::traits::CyclesPtr { self.status.cycles() }
+    fn cursor_track(&self) -> Option<crate::gfx_display::CursorTrack> {
+        Some(self.cursor.lock().track)
+    }
     fn hw_cursor(&self) -> Option<crate::gfx_display::HwCursor> {
         // A racy read of the VC3, as the display thread's snapshot does.
         let vc3 = &self.front_view().dcb.vc3;
