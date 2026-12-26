@@ -309,6 +309,9 @@ impl crate::gfx_display::GfxDisplay for Display {
         // A racy read of the registers, as the display thread's frame does.
         self.shared.get()?.regs.hw_cursor()
     }
+    fn cursor_track(&self) -> Option<crate::gfx_display::CursorTrack> {
+        Some(self.shared.get()?.regs.cursor_track())
+    }
     #[cfg(feature = "wgpu")]
     fn gpu(&self) -> Option<std::sync::Arc<iris_display::wgpu::Gpu>> {
         Some(self.shared.get()?.gpu_scanout.get()?.lock().gpu())

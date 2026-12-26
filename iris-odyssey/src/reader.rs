@@ -183,6 +183,8 @@ pub(super) struct SharedRegs {
     dispmode: [AtomicU32; 32],
     overlay_mode: [AtomicU32; 8],
     cursor: [AtomicU32; 0x100],
+    /// kernel-hive: the cursor followed for its hotspot.
+    track: parking_lot::Mutex<crate::gfx_display::CursorTrack>,
     pbj: [AtomicU32; 16],
     gen: AtomicU64,
     /// Tests: run once the copy is done, where a store can land that the
@@ -198,6 +200,7 @@ impl Default for SharedRegs {
             dispmode: std::array::from_fn(|_| AtomicU32::new(0)),
             overlay_mode: std::array::from_fn(|_| AtomicU32::new(0)),
             cursor: std::array::from_fn(|_| AtomicU32::new(0)),
+            track: Default::default(),
             pbj: std::array::from_fn(|_| AtomicU32::new(0)),
             gen: AtomicU64::new(0),
             #[cfg(test)]
@@ -239,7 +242,8 @@ impl SharedRegs {
     }
 
     pub fn set_cursor(&self, index: usize, value: u32) {
-        self.cursor[index].store(value, Relaxed);
+        let old = self.cursor[index].swap(value, Relaxed);
+        self.follow_cursor(index as u32, old != value);
         self.gen.fetch_add(1, Release);
     }
 
@@ -253,6 +257,34 @@ impl SharedRegs {
 
     pub fn cursor(&self, index: usize) -> u32 {
         self.cursor[index].load(Relaxed)
+    }
+
+    /// kernel-hive: book a cursor write for `GfxDisplay::cursor_track`.
+    fn follow_cursor(&self, index: u32, changed: bool) {
+        let (glyph, plane) = (cursor::GLYPH..cursor::GLYPH + 128, cursor::PLANE..cursor::PLANE + 64);
+        if index == cursor::POSITION {
+            let (x, y) = self.cursor_place();
+            self.track.lock().place(x, y, || self.cursor_key());
+        } else if changed && (glyph.contains(&index) || plane.contains(&index)) {
+            self.track.lock().glyph();
+        }
+    }
+
+    fn cursor_place(&self) -> (i32, i32) {
+        let p = self.cursor(cursor::POSITION as usize);
+        ((p >> 16) as i16 as i32, p as i16 as i32)
+    }
+
+    /// A key that tells cursor glyphs apart (FNV-1a over glyph and plane).
+    fn cursor_key(&self) -> u64 {
+        (cursor::GLYPH..cursor::GLYPH + 128)
+            .chain(cursor::PLANE..cursor::PLANE + 64)
+            .fold(0xcbf2_9ce4_8422_2325, |h, i| (h ^ self.cursor(i as usize) as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// kernel-hive: the cursor's place and its booked glyph changes.
+    pub fn cursor_track(&self) -> crate::gfx_display::CursorTrack {
+        *self.track.lock()
     }
 
     /// The glyph the display draws, for the host's pointer steering
@@ -356,6 +388,8 @@ impl SharedRegs {
             dst.store(src, Relaxed);
         }
         self.gen.fetch_add(1, Release);
+        let (x, y) = self.cursor_place();
+        self.track.lock().restored(x, y, self.cursor_key());
         Ok(())
     }
 }
