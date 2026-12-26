@@ -218,7 +218,9 @@ pub struct IdleParkState {
     /// ([`SHARED_LOOP_BYTES`]), so IRIX's `melf_findaddr` and `strcmp`
     /// looking up a module's symbols passed for the idle loop, and a Fuel
     /// stood five minutes at "The system is coming up."
-    only: Option<(u64, u64)>,
+    /// A second range is for a loop whose caller is elsewhere: on the Octane
+    /// `idle` calls `idler`, 180 KB away.
+    only: Option<[(u64, u64); 2]>,
     pcs: [u64; PC_RING],
     pc_len: usize,
     pc_pos: usize,
@@ -277,12 +279,15 @@ pub struct IdleParkState {
     last_cycles: u64,
 }
 
-/// `LO-HI` in hex, the upper end excluded.
-fn parse_loop(text: &str) -> (u64, u64) {
+/// `LO-HI` or `LO-HI,LO-HI` in hex, the upper ends excluded.
+fn parse_loop(text: &str) -> [(u64, u64); 2] {
     let hex = |t: &str| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
-    match text.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?))) {
-        Some((lo, hi)) if lo < hi => (lo, hi),
-        _ => panic!("IRIS_IDLE_LOOP={text:?}: want LO-HI in hex"),
+    let one = |t: &str| t.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?))).filter(|(lo, hi)| lo < hi);
+    let mut parts = text.split(',').map(one);
+    match (parts.next().flatten(), parts.next(), parts.next()) {
+        (Some(a), None, None) => [a, (0, 0)],
+        (Some(a), Some(Some(b)), None) => [a, b],
+        _ => panic!("IRIS_IDLE_LOOP={text:?}: want LO-HI or LO-HI,LO-HI in hex"),
     }
 }
 
@@ -443,7 +448,7 @@ impl IdleParkState {
     /// seeing a peer running, cut their parks to the short peer slice.
     fn idle_cluster(&self) -> Option<((u64, u64), bool)> {
         if let Some(named) = self.only {
-            return self.in_named_loop(named).then_some((named, true));
+            return self.in_named_loop(&named).then_some((named[0], true));
         }
         if self.pc_len < PC_RING {
             return None;
@@ -510,17 +515,18 @@ impl IdleParkState {
     /// after every clock tick, a third of a core on an idle Octane. A region
     /// exit in a helper counts by its return address. A sample taken as the
     /// loop leaves for new work costs that work one tick at most.
-    fn in_named_loop(&self, (lo, hi): (u64, u64)) -> bool {
+    fn in_named_loop(&self, named: &[(u64, u64); 2]) -> bool {
+        let inside = |pc: u64| named.iter().any(|&(lo, hi)| (lo..hi).contains(&pc));
         self.pc_len >= RECENT_SAMPLES
             && (1..=RECENT_SAMPLES).all(|k| {
                 let i = (self.pc_pos + PC_RING - k) % PC_RING;
-                !self.user[i] && ((lo..hi).contains(&self.pcs[i]) || (lo..hi).contains(&self.ras[i]))
+                !self.user[i] && (inside(self.pcs[i]) || inside(self.ras[i]))
             })
     }
 
     /// Whether `pc` can be the idle loop: anywhere, unless `only` says where.
     fn may_idle(&self, pc: u64) -> bool {
-        self.only.is_none_or(|(lo, hi)| (lo..hi).contains(&pc))
+        self.only.is_none_or(|r| r.iter().any(|&(lo, hi)| (lo..hi).contains(&pc)))
     }
 
     fn knows(&self, pair: (u64, u64)) -> bool {
@@ -1061,6 +1067,13 @@ mod tests {
         s.user[2] = true;
         assert!(s.idle_cluster().is_none());
         assert!(!s.wants_probe() && s.knows_compiled_idle());
+        // The caller's own range counts too.
+        s.user[2] = false;
+        s.ras[2] = 0;
+        s.pcs[2] = 0xc000_0000_0030_0010;
+        assert!(s.idle_cluster().is_none());
+        s.only = Some(super::parse_loop("c000000000265920-c000000000265f00,c000000000300000-c000000000300100"));
+        assert!(s.idle_cluster().is_some());
     }
 
     use super::*;

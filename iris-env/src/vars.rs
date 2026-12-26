@@ -26,7 +26,7 @@ vars! {
     Int IDLE_PEER_US = "IRIS_IDLE_PEER_US", Idle, "Park length while another CPU runs, in us";
     Int TIMER_SPIN_US = "IRIS_TIMER_SPIN_US", Idle, "How long the timer thread spins before a deadline, in us (default 50; 0: only sleep)";
     Int IDLE_WARMUP_SECS = "IRIS_IDLE_WARMUP_SECS", Idle, "Seconds of boot before idle loops are learned";
-    Text IDLE_LOOP = "IRIS_IDLE_LOOP", Idle, "kernel-hive: LO-HI, hex addresses of the guest kernel's idle loop: park nowhere else";
+    Text IDLE_LOOP = "IRIS_IDLE_LOOP", Idle, "kernel-hive: LO-HI[,LO-HI], hex addresses of the guest kernel's idle loop: park nowhere else";
 
     // ---- Memory ----
     Text MEM_PPMEM_BACKEND = "IRIS_MEM_PPMEM_BACKEND", Mem, "macOS: `mach` maps guest RAM with Mach VM calls instead of mmap";
