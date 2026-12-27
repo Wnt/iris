@@ -28,6 +28,8 @@ pub const SYSCTL_CURSOR_DISPLAY: u8 = 0x20;
 pub const VC1_REV: u8 = 1;
 
 pub const SRAM_SIZE: usize = 0x10000;
+/// A cursor glyph: 32 x 32, two planes.
+const CURSOR_BYTES: usize = 256;
 
 /// [`Vc1::totals`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +185,29 @@ impl Vc1 {
         (x, yl - Y_ADJ)
     }
 
+    /// kernel-hive: a key that tells cursor glyphs apart (FNV-1a over the glyph).
+    pub fn cursor_key(&self) -> u64 {
+        let at = self.reg16(CUR_EP) as usize;
+        (0..CURSOR_BYTES).fold(0xcbf2_9ce4_8422_2325, |h, i| {
+            (h ^ self.sram[(at + i) & (SRAM_SIZE - 1)] as u64).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
+    /// kernel-hive: what the write `(reg, _)`, just done with the pointer at
+    /// `at`, said about the cursor. X comes before Y, so the place is whole at Y.
+    pub fn follow_cursor(&self, reg: u32, at: u16, track: &mut crate::gfx_display::CursorTrack) {
+        let glyph = self.reg16(CUR_EP) as usize;
+        match (reg, at as usize) {
+            (VC1_CMD0, a) if a & 0xff == CUR_EP => track.glyph(),
+            (VC1_SRAM, a) if (glyph..glyph + CURSOR_BYTES).contains(&a) => track.glyph(),
+            (VC1_CMD0, a) if a & 0xff == CUR_YL => {
+                let (x, y) = self.cursor_pos();
+                track.place(x, y, || self.cursor_key());
+            }
+            _ => {}
+        }
+    }
+
     /// 2-bit cursor pixel at glyph position (cx, cy), 32x32. Plane 0 lives at
     /// words 0..63 (2 words per row) and plane 1 at words 64..127.
     #[inline]
@@ -235,6 +260,38 @@ impl Vc1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The order IRIX 4.0.5H's X server writes them in: the glyph, then X, then Y.
+    #[test]
+    fn a_new_glyph_books_the_step_of_its_hotspot() {
+        // SAFETY: plain data, valid zeroed.
+        let mut v: Box<Vc1> = unsafe { Box::new_zeroed().assume_init() };
+        let mut t = crate::gfx_display::CursorTrack::default();
+        let mut wr = |v: &mut Vc1, reg: u32, at: usize, val: u32| {
+            v.addr = at as u16;
+            v.write(reg, val);
+            v.follow_cursor(reg, at as u16, &mut t);
+            t
+        };
+        wr(&mut v, VC1_CMD0, CUR_EP, 0x3000);
+        wr(&mut v, VC1_CMD0, CUR_XL, 200);
+        let a = wr(&mut v, VC1_CMD0, CUR_YL, 300);
+        assert_eq!((a.x, a.y), v.cursor_pos());
+        // Motion is not booked.
+        wr(&mut v, VC1_CMD0, CUR_XL, 210);
+        let b = wr(&mut v, VC1_CMD0, CUR_YL, 305);
+        assert_eq!((b.x - a.x, b.y - a.y, b.dx, b.dy, b.seq), (10, 5, a.dx, a.dy, a.seq));
+        // SRAM next to the glyph is not the glyph.
+        wr(&mut v, VC1_SRAM, 0x3000 + CURSOR_BYTES, 0xffff);
+        wr(&mut v, VC1_CMD0, CUR_XL, 210);
+        assert_eq!(wr(&mut v, VC1_CMD0, CUR_YL, 305).seq, b.seq);
+        // A new glyph with another hotspot is.
+        wr(&mut v, VC1_SRAM, 0x3000, 0x8001);
+        wr(&mut v, VC1_CMD0, CUR_XL, 204);
+        let c = wr(&mut v, VC1_CMD0, CUR_YL, 299);
+        assert_eq!((c.dx - b.dx, c.dy - b.dy, c.seq), (-6, -6, b.seq + 1));
+        assert_ne!(c.picture, b.picture);
+    }
 
     #[test]
     fn the_timing_tables_total_a_frame() {
