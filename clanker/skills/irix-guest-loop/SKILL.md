@@ -28,7 +28,7 @@ works for the shell and file-exchange parts; it has no n32/n64 ABIs.
 | A bootable IRIX disk image | Install from original media: `clanker/irix/irix-install.md`. Never use a pre-built MAME CHD. |
 | A config with telnet forwarded and NFS enabled | see below |
 | Guest shell | `tools/irix-sh.py` (single-shot telnet sessions, exit status = the guest command's) |
-| Monitor | `tools/mon.py "cmd" ...` or the iris MCP server (`clanker/iris_mcp.py`); command reference in `debug.md` |
+| Monitor | `IRIS_MON_PORT=8888 tools/mon.py "cmd" ...` or the iris MCP server (`clanker/iris_mcp.py`); command reference in `debug.md` |
 | File exchange | built-in NFS: host `[nfs] shared_dir` appears as `/shared` in the guest |
 
 Minimal additions to `iris.toml` (see `HELP.md` for the full file):

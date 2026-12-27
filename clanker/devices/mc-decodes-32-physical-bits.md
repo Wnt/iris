@@ -24,6 +24,5 @@ in the CPU rather than in `Physical` keeps the caches, the ppmem window and
 the JIT's nutlb on the same 32-bit addresses, so a page like the kernel
 stack does not fall onto the slow bus path.
 
-**Also.** `tools/mon.py` talks to port 8888 unless `IRIS_MON_PORT` says
-otherwise. When a second iris runs on another `monitor_port`, set it, or
-`stop` lands on the wrong machine.
+**Also.** `tools/mon.py` needs `IRIS_MON_PORT`, the machine's `monitor_port`.
+With a default port `stop` landed on the wrong machine when two ran.
