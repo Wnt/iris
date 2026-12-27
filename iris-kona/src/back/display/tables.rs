@@ -159,6 +159,8 @@ pub struct Tables {
     cursor_mode: u32,
     cursor_at: u32,
     cursor_pos: u32,
+    /// kernel-hive: the cursor followed for its hotspot (`GfxDisplay::cursor_track`).
+    track: crate::gfx_display::CursorTrack,
     /// The DAC's cursor and its registers, and whether the frame is blanked.
     dac: Dac,
     blank: bool,
@@ -183,6 +185,7 @@ impl Default for Tables {
             cursor_mode: 0,
             cursor_at: 0,
             cursor_pos: 0,
+            track: Default::default(),
             dac: Dac::default(),
             blank: false,
             baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: None, blank: false }),
@@ -218,7 +221,7 @@ impl Tables {
     /// is the pixel store's chunks'.
     pub fn visit<S: crate::stream::Stream>(&mut self, s: &mut S) {
         // Every field is named, so a new one fails to compile until it is saved here or left out on purpose.
-        let Self { raw: _, gamma: _, gamma_loaded: _, xmap_index: _, channel0: _, did: _, mode: _, bank: _, cursor_ram: _, cursor_mode: _, cursor_at: _, cursor_pos: _, dac: _, blank: _, baked: _, dropped: _ } = self;
+        let Self { raw: _, gamma: _, gamma_loaded: _, xmap_index: _, channel0: _, did: _, mode: _, bank: _, cursor_ram: _, cursor_mode: _, cursor_at: _, cursor_pos: _, track: _, dac: _, blank: _, baked: _, dropped: _ } = self;
         s.vec_u32(&mut self.raw);
         s.bool(&mut self.gamma_loaded);
         if self.gamma_loaded {
@@ -316,6 +319,8 @@ impl Tables {
     pub fn load_cursor_words(&mut self, words: &[u32]) {
         if words.len() == self.cursor_ram.len() {
             self.cursor_ram.copy_from_slice(words);
+            let (x, y) = self.cursor_place();
+            self.track.restored(x, y, self.cursor_key());
         }
         self.rebake_cursor();
     }
@@ -410,8 +415,29 @@ impl Tables {
         self.refresh_default();
     }
 
+    /// kernel-hive: the glyph's top-left in display coordinates.
+    fn cursor_place(&self) -> (i32, i32) {
+        let at = |v: u32| (v as i64 - CursorPosition::BIAS) as i32;
+        (at(CursorPosition::X.get(self.cursor_pos)), at(CursorPosition::Y.get(self.cursor_pos)))
+    }
+
+    /// A key that tells cursor glyphs apart (FNV-1a over the glyph shown).
+    fn cursor_key(&self) -> u64 {
+        let at = self.cursor_at as usize;
+        let glyph = self.cursor_ram.get(at..at + CURSOR_SLOT).unwrap_or(&[]);
+        glyph.iter().fold(0xcbf2_9ce4_8422_2325, |h, &w| (h ^ w as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// kernel-hive: the cursor's place and its booked glyph changes.
+    pub fn cursor_track(&self) -> crate::gfx_display::CursorTrack {
+        self.track
+    }
+
     /// 0x130: a glyph's 260 words at glyph-memory address `at`.
     pub fn load_cursor(&mut self, at: u32, words: &[u32]) {
+        if at == self.cursor_at {
+            self.track.glyph();
+        }
         for (i, &w) in words.iter().enumerate() {
             match self.cursor_ram.get_mut(at as usize + i) {
                 Some(e) => *e = w,
@@ -428,8 +454,19 @@ impl Tables {
     /// modelled and are ignored.
     pub fn indirect(&mut self, selector: u32, value: u32) {
         match selector {
-            XMAP_CURSOR_IMAGE_BASE => self.cursor_at = value,
-            XMAP_CURSOR_POSITION => self.cursor_pos = value,
+            XMAP_CURSOR_IMAGE_BASE => {
+                if value != self.cursor_at {
+                    self.track.glyph();
+                }
+                self.cursor_at = value;
+            }
+            XMAP_CURSOR_POSITION => {
+                self.cursor_pos = value;
+                let (x, y) = self.cursor_place();
+                let mut track = self.track;
+                track.place(x, y, || self.cursor_key());
+                self.track = track;
+            }
             XMAP_CURSOR_MODE => self.cursor_mode = value,
             XMAP_INDEX => self.xmap_index = value,
             XMAP_ID_TABLE_DATA => return self.load_did(self.xmap_index, value),

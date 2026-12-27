@@ -457,6 +457,7 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
         blockers: vec![Arc::new(move || blocking.snapshot_blocker())],
         cards: None,
         vpro: vpro.iter().map(|(at, v)| (if vpro.len() == 1 { "vpro".to_string() } else { format!("vpro_{at}") }, v.clone())).collect(),
+        kona: None,
     };
     let cpu_presence = presence;
     scsi.register_locks();

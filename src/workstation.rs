@@ -334,6 +334,15 @@ pub trait Workstation: Send {
     fn snapshot_refusal(&self) -> Option<String> {
         Some(NOT_HERE.into())
     }
+    /// The state a board writes into the chunk store itself, an InfiniteReality pipe's; empty
+    /// without such a board. The machine is stopped.
+    fn save_pipe(&self, _store: &crate::chunk_store::ChunkStore) -> Result<Vec<crate::dev::kona::KonaChunk>, String> {
+        Ok(Vec::new())
+    }
+    /// Put back what [`Self::save_pipe`] wrote, after the image went in.
+    fn load_pipe(&self, _store: &crate::chunk_store::ChunkStore, saved: &[crate::dev::kona::KonaChunk]) -> Result<(), String> {
+        if saved.is_empty() { Ok(()) } else { Err("the snapshot holds an InfiniteReality pipe and this machine has none".into()) }
+    }
     /// What a snapshot of this machine is and must hold.
     fn snapshot_layout(&self) -> crate::snapshot::Layout {
         Default::default()

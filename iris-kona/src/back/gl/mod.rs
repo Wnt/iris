@@ -547,7 +547,9 @@ impl GlPath {
                 self.prim.push(v);
                 let n = self.prim.len();
                 if n >= 3 {
-                    let t = if n % 2 == 1 { [self.prim[n - 3], self.prim[n - 2], self.prim[n - 1]] } else { [self.prim[n - 2], self.prim[n - 3], self.prim[n - 1]] };
+                    // Every other triangle is turned, counted from the strip's start: `prim` holds
+                    // only the newest vertices, so its length does not tell which one this is.
+                    let t = if self.seen % 2 == 1 { [self.prim[n - 3], self.prim[n - 2], self.prim[n - 1]] } else { [self.prim[n - 2], self.prim[n - 3], self.prim[n - 1]] };
                     self.polygon(gl, &all_edges(t), 2, prims);
                     if n > 3 {
                         self.prim.remove(0);

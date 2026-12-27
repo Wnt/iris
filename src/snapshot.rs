@@ -745,6 +745,8 @@ pub struct Kept {
     dir: PathBuf,
     /// Every disk's copy-on-write sets, by the disk's slot.
     overlays: OverlaySets,
+    /// An InfiniteReality pipe's chunks, which it reads from the store itself.
+    pipe: Vec<crate::dev::kona::KonaChunk>,
 }
 
 /// Save to `saves/<name>/`, then run on if the machine was running.
@@ -820,6 +822,7 @@ fn write<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str, parent: Optio
             b.list.of(&mut chunks).push(NamedChunk { name, words: words.len(), hashes });
         }
     }
+    chunks.kona_chunks = m.save_pipe(&store)?;
     snap.write_chunks_manifest(&chunks).map_err(io)?;
     m.with_disk_buses(&mut |buses| export_overlays(&snap, buses))?;
     fs::remove_file(marker).map_err(io)
@@ -905,7 +908,7 @@ pub fn read<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str) -> Result<
         }
     }
     let overlays = snap.read_toml("cow.toml").map(|t| parse_cow_table(&t)).map_err(|e| format!("cow.toml: {e}"))?;
-    Ok(Kept { image, dir: snap.dir, overlays })
+    Ok(Kept { image, dir: snap.dir, overlays, pipe: chunks.kona_chunks })
 }
 
 /// Put a read snapshot into the machine, with its disks' overlays. The machine runs on only if `run`.
@@ -913,6 +916,8 @@ pub fn read<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str) -> Result<
 pub fn restore<W: Workstation + ?Sized>(m: &mut W, kept: &Kept, run: bool) -> Result<(), String> {
     m.stop();
     m.apply_image(&kept.image)?;
+    let saves = kept.dir.parent().ok_or("a snapshot has no folder above it")?;
+    m.load_pipe(&ChunkStore::new(saves), &kept.pipe)?;
     m.with_disk_buses(&mut |buses| import_overlays(&kept.dir, buses, &kept.overlays))?;
     m.restart_peripherals();
     if run {

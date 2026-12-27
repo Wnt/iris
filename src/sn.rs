@@ -775,6 +775,8 @@ pub struct IoSnapshot {
     /// The VPro boards, each under the state its metadata is kept in; their memory goes in the
     /// snapshot's VPro list.
     pub vpro: Vec<(String, Arc<crate::dev::odyssey::Odyssey>)>,
+    /// The InfiniteReality pipe, which writes its state into the chunk store itself.
+    pub kona: Option<Arc<crate::dev::kona::Kona>>,
 }
 
 /// How a bus's disks sit under its slot in a snapshot's manifest.
@@ -1195,6 +1197,19 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         }
         let board = io.blockers.iter().find_map(|b| b()).or_else(|| io.cards.as_ref().and_then(|c| c.snapshot_blocker()));
         board.or_else(|| self.nodes.iter().find_map(|n| n.chip.snapshot_refusal().or_else(|| n.flash.snapshot_refusal())))
+    }
+    fn save_pipe(&self, store: &crate::chunk_store::ChunkStore) -> Result<Vec<crate::dev::kona::KonaChunk>, String> {
+        match self.io.snapshot.as_ref().and_then(|s| s.kona.as_ref()) {
+            Some(pipe) => pipe.save_chunks(store).map_err(|e| format!("InfiniteReality pipe: {e}")),
+            None => Ok(Vec::new()),
+        }
+    }
+    fn load_pipe(&self, store: &crate::chunk_store::ChunkStore, saved: &[crate::dev::kona::KonaChunk]) -> Result<(), String> {
+        match self.io.snapshot.as_ref().and_then(|s| s.kona.as_ref()) {
+            Some(pipe) => pipe.load_chunks(store, saved).map_err(|e| format!("InfiniteReality pipe: {e}")),
+            None if saved.is_empty() => Ok(()),
+            None => Err("the snapshot holds an InfiniteReality pipe and this machine has none".into()),
+        }
     }
     fn snapshot_layout(&self) -> crate::snapshot::Layout {
         let cpu = self.cpu();

@@ -551,8 +551,8 @@ fn each_ioc3_super_io_interrupt_reaches_its_own_bridge_input() {
             r.data
         };
         let write = |at: u64, v: u32| assert_eq!(io.write32(base + at, v), BUS_OK, "write at {at:#x}");
-        // The keyboard controller answers a command byte with an
-        // acknowledge, which raises the keyboard source. The IOC3's memory BAR goes where the
+        // The mouse answers a command byte with an acknowledge, which raises
+        // the block's one source (the MediaIO has no keyboard). The IOC3's memory BAR goes where the
         // Bridge's window for its device already points.
         let raise = |device: u32| {
             let cfg = u64::from(CFG0_BASE + device * 0x1000);
@@ -560,7 +560,7 @@ fn each_ioc3_super_io_interrupt_reaches_its_own_bridge_input() {
             write(cfg + 0x04, 2);
             let window = u64::from(device_window_offset(device));
             write(window + u64::from(ioc3_reg::INT_ENABLE_SET), int::KEYBOARD);
-            write(window + 0xa8, 0xf4);
+            write(window + 0xac, 0xf4);
             assert_ne!(read(window + u64::from(ioc3_reg::INT_STATUS)) & int::KEYBOARD, 0, "device {device}: source raised");
         };
         let pending = || read(u64::from(BRIDGE_INT_STATUS) + 4) & 0xff;

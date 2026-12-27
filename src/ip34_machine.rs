@@ -202,6 +202,7 @@ fn build_baseio(
         blockers: vec![Arc::new(move || blocking_usb.snapshot_blocker())],
         cards: None,
         vpro: Vec::new(),
+        kona: None,
     };
     let devices: Vec<Arc<dyn crate::traits::Device>> = vec![ioc3.clone(), scsi.clone(), usb];
     Ok(BoardIo {

@@ -224,6 +224,8 @@ fn attach_mediaio(timers: &Arc<TimerManager>, cfg: &MachineConfig, bridge: &Brid
     mio.register_locks();
     io.devices.push(mio.clone());
     io.monitor.push(mio.ps2());
+    // The one keyboard is on the base I/O board, whose ports are the PROM's console and IRIX's /dev/input.
+    mio.ps2().unplug_keyboard();
     let rad = Arc::new(Rad1::mediaio(timers));
     if !cfg.no_audio {
         rad.enable_output(cfg.audio());
@@ -462,10 +464,8 @@ fn onyx2(
     let mut leaves = flash_part(flash);
     leaves.extend(attach_mediaio(timers, cfg, &pci_bridge, &mut io)?);
     add_snapshot_parts(&mut io, leaves, vec![("xbow".into(), xbow.clone())]);
-    if pipe.is_some() {
-        if let Some(s) = io.snapshot.as_mut() {
-            s.refusal.get_or_insert_with(|| "its InfiniteReality pipe has no saved state wired in".into());
-        }
+    if let Some(s) = io.snapshot.as_mut() {
+        s.kona = pipe.clone();
     }
     status.set_scsi_wide(true);
     io.status = Some(status);

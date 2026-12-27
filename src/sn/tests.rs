@@ -431,8 +431,8 @@ fn a_machine_starts_its_board_devices_in_order_and_stops_them_in_reverse() {
 }
 
 /// A snapshot is refused with the reason, in both directions, rather than saved from a machine
-/// that cannot be restored from it yet: an InfiniteReality pipe keeps no saved state, on a
-/// two-node Onyx2 or on an Onyx 3000.
+/// that cannot be restored from it yet: an Onyx 3000's InfiniteReality pipe keeps no saved
+/// state. An Onyx2's does.
 #[test]
 fn a_snapshot_is_refused_with_a_reason() {
     use crate::config::{GraphicsBoard, MachineProfile};
@@ -450,7 +450,10 @@ fn a_snapshot_is_refused_with_a_reason() {
             assert!(why.contains(product) && why.contains("not supported yet") && why.contains(reason), "{why}");
         }
     }
-    with_machine(onyx2, crate::ip27::test_support::machine, |m| refused(m, "Onyx2", "InfiniteReality pipe"));
+    with_machine(onyx2, crate::ip27::test_support::machine, |m| {
+        Workstation::save_snapshot(m, "s").unwrap();
+        Workstation::load_snapshot(m, "s").unwrap();
+    });
     with_machine(onyx3000, crate::ip35::test_support::machine, |m| refused(m, "Onyx 3000", "InfiniteReality pipe"));
 }
 

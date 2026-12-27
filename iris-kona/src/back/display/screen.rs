@@ -66,6 +66,9 @@ impl GfxDisplay for Display {
         // Read live from the registers, not from the last composed frame.
         self.tables.get()?.lock().snapshot().hw_cursor()
     }
+    fn cursor_track(&self) -> Option<crate::gfx_display::CursorTrack> {
+        Some(self.tables.get()?.lock().cursor_track())
+    }
     fn request_frame(&self) { self.head().request_frame(); }
     fn frame_pending(&self) -> bool { self.head().frame_pending() }
     fn set_capture(&self, on: bool) { self.head().set_capture(on); }
