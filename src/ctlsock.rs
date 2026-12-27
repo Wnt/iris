@@ -93,6 +93,7 @@
 //! | `IRIS_CTL_SOCK` | *(unset)* | listener path; unset => module off entirely |
 //! | `IRIS_CTL_SCREEN` | *(from VC2)* | `WxH` clamp surface + `screen=` in HELLO |
 //! | `IRIS_CTL_CAL_X` / `_Y` | `-31` | cursor register -> pixel calibration |
+//! | `IRIS_CTL_ARROW_X` / `_Y` | `0` | the arrow's hot spot, on boards that track their own cursor |
 //! | `IRIS_CTL_DEADBAND` | `1` | MOVEA convergence deadband, px |
 //! | `IRIS_CTL_MOVE_STEP` | `96` | pacing budget, counts per window per axis |
 //! | `IRIS_CTL_MOVE_WINDOW` | `10` | pacing window, wall ms (PS/2 samples at 100 Hz) |
@@ -184,6 +185,7 @@ fn env_bool(name: &str, default: bool) -> bool {
 #[derive(Clone, Copy)]
 struct Cfg {
     cal_x: i32,
+    arrow: (i32, i32),
     cal_y: i32,
     deadband: i32,
     move_step: i32,
@@ -203,6 +205,7 @@ impl Cfg {
     fn from_env() -> Self {
         Self {
             cal_x: env_i64("IRIS_CTL_CAL_X", -31) as i32,
+            arrow: (env_i64("IRIS_CTL_ARROW_X", 0) as i32, env_i64("IRIS_CTL_ARROW_Y", 0) as i32),
             cal_y: env_i64("IRIS_CTL_CAL_Y", -31) as i32,
             deadband: env_i64("IRIS_CTL_DEADBAND", 1).max(0) as i32,
             move_step: env_i64("IRIS_CTL_MOVE_STEP", 96).clamp(1, 255) as i32,
@@ -331,9 +334,11 @@ struct Target {
 }
 
 /// The cursor's hot spot, tracked from the changes the VC2 books
-/// (`CursorSwaps`): the registers place the picture, and the pointer is this
-/// far into it. The arrow the golden parks has its hot spot at 0,0, so a
-/// change back to that picture also clears any error picked up on the way.
+/// (`CursorTrack`): the registers place the picture, and the pointer is this
+/// far into it. The arrow the golden parks has its hot spot at `rest` (0,0
+/// but for GR2, where IRIX 4.0.5's X server puts pictures at the right of the
+/// 32 columns), so a change back to that picture also clears any error picked
+/// up on the way.
 #[derive(Clone, Copy, Default)]
 struct HotSpot {
     x: i32,
@@ -343,6 +348,7 @@ struct HotSpot {
     dx: i32,
     dy: i32,
     arrow: u64,
+    rest: (i32, i32),
 }
 
 impl HotSpot {
@@ -350,7 +356,8 @@ impl HotSpot {
     fn follow(&mut self, s: &CursorTrack) -> bool {
         if self.epoch != Some(s.epoch) {
             // A restore, or the first look: whatever is up now is the arrow.
-            *self = HotSpot { epoch: Some(s.epoch), arrow: s.picture, ..HotSpot::default() };
+            let (x, y) = self.rest;
+            *self = HotSpot { x, y, epoch: Some(s.epoch), arrow: s.picture, rest: self.rest, ..HotSpot::default() };
         }
         if self.seq == s.seq {
             return false;
@@ -358,7 +365,7 @@ impl HotSpot {
         let (dx, dy) = (s.dx - self.dx, s.dy - self.dy);
         (self.seq, self.dx, self.dy) = (s.seq, s.dx, s.dy);
         if s.picture == self.arrow {
-            (self.x, self.y) = (0, 0);
+            (self.x, self.y) = self.rest;
         } else {
             // The hot spot is inside the 32 x 32 picture.
             self.x = (self.x - dx).clamp(0, 31);
@@ -804,7 +811,7 @@ fn engine_loop(shared: Arc<Shared>) {
         next_stat: now + cfg.stat_period,
         next_round: now,
         last_cur: (0, 0),
-        hot: HotSpot::default(),
+        hot: HotSpot { rest: cfg.arrow, ..HotSpot::default() },
         lamps: [None; 2],
     };
     let tick = cfg.move_window.min(Duration::from_millis(5));
@@ -1555,8 +1562,12 @@ mod tests {
 
     #[test]
     fn the_hot_spot_follows_cursor_changes() {
-        let mut s = CursorTrack::default();
-        s.picture = 7;
+        let up = |epoch| {
+            let mut t = CursorTrack::default();
+            (t.epoch, t.picture) = (epoch, 7);
+            t
+        };
+        let mut s = up(0);
         let mut h = HotSpot::default();
         assert!(!h.follow(&s));
         (s.seq, s.dx, s.dy, s.picture) = (1, -15, -14, 8);
@@ -1570,10 +1581,17 @@ mod tests {
         h.follow(&s);
         assert_eq!((h.x, h.y), (8, 8));
         // A restore starts over with the picture it brought.
-        s = CursorTrack::default();
-        (s.epoch, s.picture) = (1, 7);
+        s = up(1);
         h.follow(&s);
         assert_eq!((h.x, h.y), (0, 0));
+        // An arrow whose hot spot is not at the corner.
+        h.rest = (17, 1);
+        s = up(2);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (17, 1));
+        (s.seq, s.dx, s.dy, s.picture) = (1, -6, -6, 8);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (23, 7));
     }
 
     #[test]
