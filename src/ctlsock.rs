@@ -1484,7 +1484,8 @@ mod tests {
 
     #[test]
     fn the_hot_spot_follows_cursor_changes() {
-        let mut s = CursorSwaps { picture: 7, ..CursorSwaps::default() };
+        let mut s = CursorTrack::default();
+        s.picture = 7;
         let mut h = HotSpot::default();
         assert!(!h.follow(&s));
         (s.seq, s.dx, s.dy, s.picture) = (1, -15, -14, 8);
@@ -1498,7 +1499,8 @@ mod tests {
         h.follow(&s);
         assert_eq!((h.x, h.y), (8, 8));
         // A restore starts over with the picture it brought.
-        s = CursorSwaps { epoch: 1, picture: 7, ..CursorSwaps::default() };
+        s = CursorTrack::default();
+        (s.epoch, s.picture) = (1, 7);
         h.follow(&s);
         assert_eq!((h.x, h.y), (0, 0));
     }
