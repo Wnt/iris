@@ -680,13 +680,30 @@ pub(super) struct DisplayFifoSnapshot {
     count: u32,
     i2c_main_cmd: u32,
     i2c_opt_cmd: u32,
+    #[serde(deserialize_with = "two_wire_state")]
     two_wire: [TwoWire; 2],
     clock_ics: [u8; 8],
     clock_ami: [u8; 8],
     clock_last: Option<u8>,
-    #[serde(default)]
+    #[serde(deserialize_with = "super::snapshot::added")]
     dac_test_written: bool,
     mode: ScanoutMode,
+}
+
+/// The first layout kept a port as the address byte of an open write and the
+/// register its next byte goes to.
+fn two_wire_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[TwoWire; 2], D::Error> {
+    use serde::Deserialize;
+    if !super::snapshot::reading_first_layout() {
+        return Deserialize::deserialize(d);
+    }
+    let ports: [(Option<u8>, Option<u8>); 2] = Deserialize::deserialize(d)?;
+    Ok(ports.map(|(address, register)| TwoWire {
+        address: address.map(|byte| byte >> 1),
+        register,
+        busy: address.is_some(),
+        ..TwoWire::default()
+    }))
 }
 
 impl DisplayFifoSnapshot {

@@ -267,6 +267,7 @@ pub(super) struct Widget {
     pub ctx_shadow_addr_upper: u32,
     pub ctx_shadow_addr_lower: u32,
     pub buzz: [u32; 6],
+    #[serde(deserialize_with = "super::snapshot::added")]
     pub board_extra: [u32; 12],
     pub nic: u32,
     // Command-FIFO self-test.
@@ -1410,7 +1411,7 @@ pub(super) struct BoardSnapshot {
     read_word: u32,
     dest_base: u32,
     pixel_mode: [u32; 4],
-    #[serde(default)]
+    #[serde(deserialize_with = "super::snapshot::added")]
     pixel_map_lut: [u32; 2],
     slots: Vec<u8>,
     tex: TexState,
@@ -1668,6 +1669,26 @@ impl ImageSnapshot {
 }
 
 impl BoardSnapshot {
+    /// Bring a layout-1 state to this one: the polygon marks covered a
+    /// 1280x1024 plane, and "no polygon open" was spelled with its size.
+    pub(super) fn upgrade_first_layout(&mut self) -> Result<(), String> {
+        let (width, height) = (ODSY_WIDTH as usize, ODSY_HEIGHT as usize);
+        let s = &mut self.stream;
+        if s.poly_marks.len() != width * height {
+            return Err(format!("VPro polygon marks have {} entries, expected {}", s.poly_marks.len(), width * height));
+        }
+        let mut marks = vec![0u8; ODSY_MAX_WIDTH as usize * ODSY_MAX_HEIGHT as usize];
+        for (new, old) in marks.chunks_exact_mut(ODSY_MAX_WIDTH as usize).zip(s.poly_marks.chunks_exact(width)) {
+            new[..width].copy_from_slice(old);
+        }
+        s.poly_marks = marks;
+        if s.poly_row_hi == 0 {
+            s.poly_row_lo = ODSY_MAX_HEIGHT;
+            s.poly_col_lo = ODSY_MAX_WIDTH;
+        }
+        Ok(())
+    }
+
     pub(super) fn capture(board: &Board) -> Result<Self, String> {
         Ok(Self {
             widget: board.widget.clone(),

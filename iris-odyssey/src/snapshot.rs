@@ -78,7 +78,45 @@ fn pack_vram(words: &[u64], bytes: u64) -> Result<Vec<u32>, String> {
     Ok(packed)
 }
 
+thread_local! {
+    static FIRST_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether decode_state() is reading the state's first layout. Upstream added
+/// fields at b7f2e587 and left the version at 1, and the encoding is
+/// positional, so only the bytes themselves tell the two apart.
+pub(super) fn reading_first_layout() -> bool {
+    FIRST_LAYOUT.get()
+}
+
+/// `deserialize_with` for a field the first layout did not have: there it
+/// takes no bytes and gets its power-on value.
+pub(super) fn added<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    if reading_first_layout() {
+        return Ok(T::default());
+    }
+    T::deserialize(d)
+}
+
 fn decode_state(bytes: &[u8]) -> Result<OdysseyState, String> {
+    let error = match decode_layout(bytes) {
+        Ok(state) => return Ok(state),
+        Err(error) => error,
+    };
+    FIRST_LAYOUT.set(true);
+    let first = decode_layout(bytes);
+    FIRST_LAYOUT.set(false);
+    // Neither layout: the current one's error is the one to report.
+    let mut state = first.map_err(|_| error)?;
+    state.board.upgrade_first_layout()?;
+    Ok(state)
+}
+
+fn decode_layout(bytes: &[u8]) -> Result<OdysseyState, String> {
     if bytes.len() > ODYSSEY_STATE_MAX_BYTES {
         return Err(format!(
             "VPro state is {} bytes, maximum is {ODYSSEY_STATE_MAX_BYTES}",
