@@ -264,7 +264,8 @@ impl Default for Gl {
             mv: Stack { m: [math::IDENT; MV_DEPTH], top: 0 },
             proj: Stack { m: [math::IDENT; PROJ_DEPTH], top: 0 },
             tex: Stack { m: [math::IDENT; TEX_DEPTH], top: 0 },
-            light: Lighting::default(),
+            // GL's start: colour material tracks ambient and diffuse of both faces, and is off. Clients enable it without naming either.
+            light: Lighting { cmat_param: 5, cmat_face: 2, ..Lighting::default() },
             normal_stale: false,
             color: [1.0; 4],
             index: 1.0,
@@ -622,7 +623,10 @@ impl Gl {
             gl::SAMPLE_ALPHA_TO_ONE => r.ms.alpha_to_one = on,
             gl::SAMPLE_MASK => r.ms.mask_on = on,
             gl::NORMALIZE => self.light.normalize = on as u32,
-            gl::COLOR_MATERIAL => self.light.cmat_on = on as u32,
+            gl::COLOR_MATERIAL => {
+                self.light.cmat_on = on as u32;
+                self.light.track_color(self.color);
+            }
             // A clip plane's enable goes through the generic enable token, which takes the names 0x3000 to
             // 0x3005 (established). Not part of the draw state:
             // the vertex path reads the planes at begin.
@@ -779,7 +783,31 @@ impl Gl {
             (SET_FOG_PARAMETER_FLOAT_FORM, 5) | (SET_FOG_PARAMETER_INTEGER_FORM, 5) => return self.fog(selector == SET_FOG_PARAMETER_INTEGER_FORM, a),
             (SET_LIGHT_PARAMETER_FLOAT_FORM, 6) | (SET_LIGHT_PARAMETER_INTEGER_FORM, 6) => return self.light(selector == SET_LIGHT_PARAMETER_INTEGER_FORM, a),
             (SET_LIGHTING_MODEL_PARAMETER_FLOAT_FORM, 5) | (SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, 5) => return self.light_model(selector == SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, a),
-            (SET_MATERIAL_PARAMETER_FLOAT_FORM, 6) => return self.material(a),
+            (SET_MATERIAL_PARAMETER_FLOAT_FORM, 6) => {
+                let taken = self.material(a);
+                // A tracked property keeps the current colour whatever glMaterial says.
+                self.light.track_color(self.color);
+                return taken;
+            }
+            // GL's argument order (inferred): the face, then the property.
+            (SET_COLOUR_MATERIAL_TRACKING, 2) => {
+                let param = match a[1] {
+                    gl::EMISSION => 1,
+                    gl::AMBIENT => 2,
+                    gl::DIFFUSE => 3,
+                    gl::SPECULAR => 4,
+                    gl::AMBIENT_AND_DIFFUSE => 5,
+                    _ => return Taken::Error(gl::INVALID_ENUM),
+                };
+                let face = match a[0] {
+                    gl::FRONT => 0,
+                    gl::BACK => 1,
+                    gl::FRONT_AND_BACK => 2,
+                    _ => return Taken::Error(gl::INVALID_ENUM),
+                };
+                (self.light.cmat_param, self.light.cmat_face) = (param, face);
+                self.light.track_color(self.color);
+            }
             _ => return Taken::Unmodelled,
         }
         self.dirty = true;
@@ -1237,6 +1265,23 @@ mod tests {
         let a = [gl::LIGHT_MODEL_TWO_SIDE, 0, 0, 0, 0];
         g.state(SET_LIGHTING_MODEL_PARAMETER_INTEGER_FORM, &a);
         assert_eq!(g.light.two_sided, 0, "the integer form");
+    }
+
+    /// Colour material works as GL starts it: enabled with nothing else said, the current colour is
+    /// ambient and diffuse at once, glMaterial does not move them, and the tracking command narrows it.
+    #[test]
+    fn colour_material_tracks_ambient_and_diffuse_by_default() {
+        let mut g = Gl::default();
+        g.color = [0.25, 0.5, 0.125, 1.0];
+        g.state(ENABLE_CAPABILITY, &[gl::COLOR_MATERIAL]);
+        assert_eq!((g.light.mat[0].ambient, g.light.mat[1].diffuse), ([0.25, 0.5, 0.125], g.color));
+        let white = [gl::FRONT_AND_BACK, gl::DIFFUSE].into_iter().chain([1.0f32; 4].map(f32::to_bits)).collect::<Vec<_>>();
+        g.state(SET_MATERIAL_PARAMETER_FLOAT_FORM, &white);
+        assert_eq!(g.light.mat[0].diffuse, g.color, "a tracked property ignores glMaterial");
+        g.state(SET_COLOUR_MATERIAL_TRACKING, &[gl::FRONT, gl::EMISSION]);
+        assert_eq!((g.light.mat[0].emission, g.light.mat[1].emission), ([0.25, 0.5, 0.125], [0.0; 3]));
+        g.state(SET_MATERIAL_PARAMETER_FLOAT_FORM, &white);
+        assert_eq!(g.light.mat[0].diffuse, [1.0; 4], "diffuse is free again");
     }
 
     /// The double forms of the matrix tokens equal the float forms, and the frustum and
