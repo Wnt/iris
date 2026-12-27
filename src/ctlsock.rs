@@ -95,7 +95,7 @@
 //! | `IRIS_CTL_STAT_PERIOD` | `15` | `EV STATS` heartbeat period, wall s |
 //! | `IRIS_CTL_TRACE` | `0` | 1 => per-verb engine trace on stderr |
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -324,7 +324,7 @@ struct Target {
 /// (`CursorSwaps`): the registers place the picture, and the pointer is this
 /// far into it. The arrow the golden parks has its hot spot at 0,0, so a
 /// change back to that picture also clears any error picked up on the way.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct HotSpot {
     x: i32,
     y: i32,
@@ -333,6 +333,10 @@ struct HotSpot {
     dx: i32,
     dy: i32,
     arrow: u64,
+    /// Key of the picture that is up.
+    picture: u64,
+    /// Hot spots measured at rest ([`Reckon`]), by picture.
+    known: HashMap<u64, (i32, i32)>,
 }
 
 impl HotSpot {
@@ -340,21 +344,86 @@ impl HotSpot {
     fn follow(&mut self, s: &CursorTrack) -> bool {
         if self.epoch != Some(s.epoch) {
             // A restore, or the first look: whatever is up now is the arrow.
-            *self = HotSpot { epoch: Some(s.epoch), arrow: s.picture, ..HotSpot::default() };
+            *self = HotSpot { epoch: Some(s.epoch), arrow: s.picture, picture: s.picture, ..HotSpot::default() };
         }
         if self.seq == s.seq {
             return false;
         }
         let (dx, dy) = (s.dx - self.dx, s.dy - self.dy);
         (self.seq, self.dx, self.dy) = (s.seq, s.dx, s.dy);
+        self.picture = s.picture;
         if s.picture == self.arrow {
             (self.x, self.y) = (0, 0);
+        } else if let Some(&at) = self.known.get(&s.picture) {
+            (self.x, self.y) = at;
         } else {
             // The hot spot is inside the 32 x 32 picture.
             self.x = (self.x - dx).clamp(0, 31);
             self.y = (self.y - dy).clamp(0, 31);
         }
         true
+    }
+}
+
+/// Where the pointer is by the counts sent to the guest.
+///
+/// A step booked while the pointer is moving holds some of the motion too, so
+/// a hot spot read from it can be tens of pixels off. Under the arrow the
+/// registers are the pointer itself; from there the counts lead to it under
+/// any other picture, as long as the guest moves one pixel per count
+/// (`xset m 1/1 0`). That is checked at every stop from arrow to arrow.
+#[derive(Default)]
+struct Reckon {
+    at: Option<(i32, i32)>,
+    /// Counts sent since the last stop under the arrow.
+    sent: i32,
+    exact: bool,
+    last: Option<Instant>,
+}
+
+impl Reckon {
+    /// The guest has drawn everything it was sent.
+    const REST: Duration = Duration::from_millis(150);
+
+    fn moved(&mut self, dx: i32, dy: i32, w: i32, h: i32) {
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        if let Some((x, y)) = self.at.as_mut() {
+            *x = (*x + dx).clamp(0, w - 1);
+            *y = (*y + dy).clamp(0, h - 1);
+        }
+        self.sent = self.sent.saturating_add(dx.abs() + dy.abs());
+        self.last = Some(Instant::now());
+    }
+
+    fn resting(&self) -> bool {
+        self.last.is_none_or(|t| t.elapsed() >= Self::REST)
+    }
+
+    /// The pointer rests with the glyph's corner at `corner`. True when that
+    /// changed the hot spot.
+    fn rest(&mut self, hot: &mut HotSpot, corner: (i32, i32)) -> bool {
+        if hot.picture == hot.arrow {
+            if let Some(at) = self.at {
+                if self.sent >= 8 {
+                    self.exact = (at.0 - corner.0).abs() <= 1 && (at.1 - corner.1).abs() <= 1;
+                }
+            }
+            (self.at, self.sent) = (Some(corner), 0);
+            return false;
+        }
+        let Some(at) = self.at.filter(|_| self.exact) else {
+            return false;
+        };
+        let spot = (at.0 - corner.0, at.1 - corner.1);
+        if !(0..32).contains(&spot.0) || !(0..32).contains(&spot.1) || hot.known.contains_key(&hot.picture) {
+            return false;
+        }
+        hot.known.insert(hot.picture, spot);
+        let old = (hot.x, hot.y);
+        (hot.x, hot.y) = spot;
+        old != spot
     }
 }
 
@@ -755,6 +824,7 @@ struct Engine {
     next_round: Instant,
     last_cur: (i32, i32),
     hot: HotSpot,
+    reckon: Reckon,
 }
 
 fn engine_loop(shared: Arc<Shared>) {
@@ -777,6 +847,7 @@ fn engine_loop(shared: Arc<Shared>) {
         next_round: now,
         last_cur: (0, 0),
         hot: HotSpot::default(),
+        reckon: Reckon::default(),
     };
     let tick = cfg.move_window.min(Duration::from_millis(5));
     while !e.shared.stop.load(Ordering::Acquire) {
@@ -827,6 +898,9 @@ impl Engine {
             let t = self.shared.display.as_ref()?.cursor_track()?;
             if self.hot.follow(&t) {
                 self.shared.trace(&format!("HOT {},{} swap={}", self.hot.x, self.hot.y, self.hot.seq));
+            }
+            if self.reckon.resting() && self.reckon.rest(&mut self.hot, (t.x, t.y)) {
+                self.shared.trace(&format!("HOT {},{} measured", self.hot.x, self.hot.y));
             }
             return Some((t.x + self.hot.x, t.y + self.hot.y));
         };
@@ -907,6 +981,7 @@ impl Engine {
         self.btnq.clear();
         self.gain = Gain::new();
         self.last_cur = (0, 0);
+        self.reckon = Reckon::default();
         // Buttons: the restored guest has none held. Tell the PS/2 device so
         // its own button byte matches, then clear ours.
         if self.buttons != 0 {
@@ -915,7 +990,18 @@ impl Engine {
         }
     }
 
-    fn push_mouse(&self, dx: i32, dy: i32) {
+    /// A picture whose hot spot is only a guess, and will be measured once the
+    /// pointer has rested.
+    fn hot_spot_open(&self) -> bool {
+        self.shared.rex3.is_none()
+            && self.reckon.exact
+            && !self.reckon.resting()
+            && self.hot.picture != self.hot.arrow
+            && !self.hot.known.contains_key(&self.hot.picture)
+    }
+
+    fn push_mouse(&mut self, dx: i32, dy: i32) {
+        self.reckon.moved(dx, dy, self.shared.surf_w, self.shared.surf_h);
         self.shared.ps2.push_mouse_input(self.buttons, dx, dy, 0);
     }
 
@@ -1309,6 +1395,14 @@ impl Engine {
         let ex = f.tx - cx;
         let ey = f.ty - cy;
         if ex.abs() <= cfg.deadband && ey.abs() <= cfg.deadband {
+            if self.hot_spot_open() {
+                // Let it rest, measure, and correct what is left.
+                f.last_issue = (0, 0);
+                f.last_read = (cx, cy);
+                self.next_round = Instant::now() + Reckon::REST;
+                self.flight = Some(f);
+                return;
+            }
             self.shared
                 .counters
                 .movea_converged
@@ -1503,6 +1597,47 @@ mod tests {
         (s.epoch, s.picture) = (1, 7);
         h.follow(&s);
         assert_eq!((h.x, h.y), (0, 0));
+    }
+
+    #[test]
+    fn a_hot_spot_booked_in_motion_is_measured_at_rest() {
+        let mut s = CursorTrack::default();
+        s.picture = 7;
+        let (mut h, mut r) = (HotSpot::default(), Reckon::default());
+        h.follow(&s);
+        r.rest(&mut h, (100, 100));
+        // Arrow to arrow, one pixel a count: the counts can be trusted.
+        r.moved(50, 40, 1280, 1024);
+        r.rest(&mut h, (150, 140));
+        assert!(r.exact);
+        // On to a text cursor, hot spot 4,8, booked with 24 pixels of motion.
+        r.moved(100, 0, 1280, 1024);
+        (s.seq, s.dx, s.dy, s.picture) = (1, -28, -8, 8);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (28, 8));
+        assert!(r.rest(&mut h, (246, 132)));
+        assert_eq!((h.x, h.y), (4, 8));
+        // Known from now on, however the next change is booked.
+        (s.seq, s.picture) = (2, 7);
+        h.follow(&s);
+        (s.seq, s.dx, s.picture) = (3, 20, 8);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (4, 8));
+    }
+
+    #[test]
+    fn an_accelerated_pointer_is_not_reckoned() {
+        let mut s = CursorTrack::default();
+        s.picture = 7;
+        let (mut h, mut r) = (HotSpot::default(), Reckon::default());
+        h.follow(&s);
+        r.rest(&mut h, (100, 100));
+        r.moved(50, 0, 1280, 1024);
+        r.rest(&mut h, (195, 100));
+        assert!(!r.exact);
+        h.picture = 8;
+        assert!(!r.rest(&mut h, (190, 95)));
+        assert!(h.known.is_empty());
     }
 
     #[test]
