@@ -138,6 +138,17 @@ impl<'a> Planes<'a> {
         self.shade_samples_with::<false>(ds, index, src, z_at, covered)
     }
 
+    /// Whether a fragment at depth `z` leaves nothing behind whatever its colour: it fails the depth
+    /// test, and there is no stencil to note it. It need not be textured then.
+    #[inline(always)]
+    fn hidden(&self, ds: &DrawState, index: usize, z: u32) -> bool {
+        match (&self.depth, &self.stencil) {
+            // SAFETY: the pixel is inside the screen, which the array covers.
+            (Some(d), None) if ds.depth_test => !ds.depth_func.passes(z, unsafe { d.load(index) }),
+            _ => false,
+        }
+    }
+
     /// One fragment at plane index `index`, through the tests and writes that come after
     /// ownership and the stipples: alpha, stencil, depth, blend, logic operation, colour mask.
     #[inline(always)]
@@ -503,6 +514,25 @@ impl Sampler for Enhanced {
     }
 }
 
+/// The quads of the row pair `y`, `y + 1` that can hold a pixel of `t`: the first quad's x (even) and
+/// the end, inside `x0..x1` (`x0` even). Each edge function rises or falls with x, so it bounds the
+/// covered pixels from one side; the better of the two rows is taken, so a covered pixel is never
+/// left out, and the pixels inside are still tested one by one.
+fn row_span(t: &Tri, y: i32, x0: i32, x1: i32) -> (i32, i32) {
+    let (mut lo, mut hi) = (x0 as i64, x1 as i64);
+    for k in 0..3 {
+        let (a, c) = (t.a[k], t.c[k] + t.b[k] * y as i64 + t.b[k].max(0));
+        // The pixels with a * x + c >= 0.
+        match a.signum() {
+            1 => lo = lo.max(-c.div_euclid(a)),
+            -1 => hi = hi.min(c.div_euclid(-a) + 1),
+            _ if c < 0 => return (x0, x0),
+            _ => {}
+        }
+    }
+    if lo >= hi { (x0, x0) } else { (lo as i32 & !1, hi as i32) }
+}
+
 /// The triangle `job`, in the pixels of `r`, with fog of curve `FOG` (0: none; `fog::LINEAR`,
 /// `fog::EXP`, `fog::EXP2`), with coverage (`AA`) when it is a triangle of a smoothed primitive,
 /// without multisampling or a stipple when `PLAIN`, and sampling a texture with `S`.
@@ -517,8 +547,11 @@ fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S:
     let tex = store.texture();
     // Only read with fog on (`FOG` != 0); the default stands in otherwise and is never used.
     let fog = ds.fog.unwrap_or(super::fog::Fog::OFF);
+    // A smoothed or multisampled triangle reaches pixels whose corner is outside it: those walk every quad.
+    let whole = AA || (!PLAIN && ds.samples.is_some());
     for qy in (qy0..r.y1).step_by(2) {
-        for qx in (qx0..r.x1).step_by(2) {
+        let (from, to) = if whole { (qx0, r.x1) } else { row_span(t, qy, qx0, r.x1) };
+        for qx in (from..to).step_by(2) {
             // The texture coordinates at a sample, and the level of detail from the
             // quad's differences: log2 of the larger of the s and t steps in texels of
             // level 0, times the LOD scale (16 times the factor). A volume's third
@@ -532,10 +565,10 @@ fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S:
                 let r = if volume { w(2) } else { 0.0f32 };
                 if q.abs() > 1e-30f32 { (w(0) / q, w(1) / q, if volume { r / q } else { 0.0f32 }) } else { (w(0), w(1), r) }
             };
+            // Three of the quad's four coordinates serve the level of detail and the pixels both.
+            let corners = if ds.texture.is_some() { [coord(qx, qy), coord(qx + 1, qy), coord(qx, qy + 1)] } else { [(0.0f32, 0.0f32, 0.0f32); 3] };
             let lod = ds.texture.as_ref().map(|d| {
-                let (s0, t0, r0) = coord(qx, qy);
-                let (sx, tx, rx) = coord(qx + 1, qy);
-                let (sy, ty, ry) = coord(qx, qy + 1);
+                let [(s0, t0, r0), (sx, tx, rx), (sy, ty, ry)] = corners;
                 let l0 = d.levels[0];
                 let (fw, fh) = (l0.w.max(1) as f32, l0.h.max(1) as f32);
                 let mut rho = ((sx - s0) * fw).abs().max(((sy - s0) * fw).abs()).max(((tx - t0) * fh).abs()).max(((ty - t0) * fh).abs());
@@ -607,9 +640,15 @@ fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S:
                         continue;
                     }
                 }
+                if PLAIN && planes.hidden(ds, index, depth_at(t, (x - t.origin[0]) as i64, (y - t.origin[1]) as i64)) {
+                    continue;
+                }
                 let mut src = [at(t, 0, i, j, 8191.0f32), at(t, 1, i, j, 8191.0f32), at(t, 2, i, j, 8191.0f32), at(t, 3, i, j, 8191.0f32)];
                 if let (Some(d), Some(lod)) = (&ds.texture, lod) {
-                    let (s, tt, r) = coord(x, y);
+                    let (s, tt, r) = match (dy, dx) {
+                        (1, 1) => coord(x, y),
+                        _ => corners[(dy * 2 + dx) as usize],
+                    };
                     let texel = S::sample(tex, d, s, tt, r, lod);
                     src = environment(d, src, texel);
                 }
@@ -648,5 +687,39 @@ fn run_tri<const FOG: u8, const AA: bool, const PLAIN: bool, const ADD: bool, S:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the edges, no pixel of a triangle is outside the span its row pair gives.
+    #[test]
+    fn a_row_span_holds_every_covered_pixel() {
+        let mut seed = 11u64;
+        let mut next = |n: i64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as i64 % (2 * n + 1) - n
+        };
+        let mut covered = 0;
+        for _ in 0..4000 {
+            let mut t = Tri::default();
+            for k in 0..3 {
+                (t.a[k], t.b[k], t.c[k]) = (next(9), next(9), next(200));
+            }
+            let (x0, x1) = (4, 37);
+            for y in (0..20).step_by(2) {
+                let (from, to) = row_span(&t, y, x0, x1);
+                assert!(from & 1 == 0 && from >= x0 && to <= x1.max(x0));
+                for (x, row) in (x0..x1).flat_map(|x| [(x, y), (x, y + 1)]) {
+                    if (0..3).all(|k| t.a[k] * x as i64 + t.b[k] * row as i64 + t.c[k] >= 0) {
+                        assert!(x >= from && x < to, "({x}, {row}) is outside {from}..{to}");
+                        covered += 1;
+                    }
+                }
+            }
+        }
+        assert!(covered > 1000);
     }
 }

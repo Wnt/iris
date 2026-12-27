@@ -227,8 +227,34 @@ fn compose_layers(store: &PixelStore, tables: &Baked, row: &mut [u32], src: usiz
         // SAFETY: `i` is inside the managed area, which the array covers.
         a.as_ref().map_or(0, |a| unsafe { a.load(src + i) })
     };
-    for (i, px) in row.iter_mut().enumerate() {
-        let id = OVERLAY_ID_FIRST + ((at(&did, i) >> 8) & 0x1f) as usize;
+    // Mostly nothing lies over the main window: a stretch whose popup and both
+    // overlay buffers are zero shows it unchanged, unless an overlay window is
+    // opaque, and is passed over without looking at each pixel's window.
+    let opaque = (0..32).any(|k| matches!(tables.window(OVERLAY_ID_FIRST + k), Window::Layer { opaque: true, .. }));
+    let empty = |from: usize, to: usize| -> bool { !opaque && (from..to).fold(0, |v, i| v | at(&popup, i) | at(&overlay[0], i) | at(&overlay[1], i)) == 0 };
+    const STRETCH: usize = 32;
+    for (n, px) in row.chunks_mut(STRETCH).enumerate() {
+        let from = n * STRETCH;
+        if !empty(from, from + px.len()) {
+            layered(tables, px, from, &at, &did, &popup, &overlay);
+        }
+    }
+}
+
+/// One stretch of [`compose_layers`], pixel by pixel; `from` is its first pixel in the row.
+#[inline]
+fn layered<'a>(
+    tables: &Baked,
+    row: &mut [u32],
+    from: usize,
+    at: &impl Fn(&Option<super::store::WordArray<'a>>, usize) -> u32,
+    did: &Option<super::store::WordArray<'a>>,
+    popup: &Option<super::store::WordArray<'a>>,
+    overlay: &[Option<super::store::WordArray<'a>>; 2],
+) {
+    for (k, px) in row.iter_mut().enumerate() {
+        let i = from + k;
+        let id = OVERLAY_ID_FIRST + ((at(did, i) >> 8) & 0x1f) as usize;
         if let Window::Layer { base, planes, opaque, bank } = tables.window(id) {
             let v = at(&overlay[bank as usize & 1], i) & ((1 << planes) - 1);
             if v != 0 || opaque {
@@ -236,7 +262,7 @@ fn compose_layers(store: &PixelStore, tables: &Baked, row: &mut [u32], src: usiz
             }
         }
         if let Window::Layer { base, planes, .. } = tables.window(POPUP_ID) {
-            let v = at(&popup, i) & ((1 << planes) - 1);
+            let v = at(popup, i) & ((1 << planes) - 1);
             if v != 0 {
                 *px = tables.layer(base, v);
             }

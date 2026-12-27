@@ -23,7 +23,7 @@ use crate::display::{Composed, Head, HeadHandle, VideoTiming, Want};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The default frame period: 60 Hz.
 pub const FRAME_PERIOD: Duration = Duration::from_micros(16_667);
@@ -96,6 +96,31 @@ struct Scan {
     clock: Arc<Clock>,
     handle: DisplayHandle,
     sink: Mutex<super::Compositor>,
+    pace: Mutex<Pace>,
+}
+
+/// How often a changed screen is composed. A board that draws all the time
+/// touches its store in every field; on a slow host composing each of them
+/// would take a large part of a core from the drawing itself. A composition
+/// that took long is followed by three times as long without one: the change
+/// stays marked, and a later field shows it.
+#[derive(Default)]
+struct Pace {
+    rest_until: Option<Instant>,
+}
+
+/// A composition up to this long never delays the next.
+const QUICK: Duration = Duration::from_millis(3);
+
+impl Pace {
+    fn resting(&self, now: Instant) -> bool {
+        self.rest_until.is_some_and(|t| now < t)
+    }
+
+    fn composed(&mut self, began: Instant, ended: Instant) {
+        let took = ended.saturating_duration_since(began);
+        self.rest_until = (took > QUICK).then(|| ended + (took * 3).min(Duration::from_millis(100)));
+    }
 }
 
 impl Head for Scan {
@@ -108,12 +133,14 @@ impl Head for Scan {
 
     fn changed(&self) -> bool {
         let _busy = self.clock.busy.lock();
-        !self.clock.paused.load(Acquire) && self.sink.lock().drawn()
+        !self.clock.paused.load(Acquire) && !self.pace.lock().resting(Instant::now()) && self.sink.lock().drawn()
     }
 
     fn compose(&self, screen: &mut crate::disp::Screen, _want: Want) -> Composed {
         let _busy = self.clock.busy.lock();
+        let began = Instant::now();
         self.sink.lock().compose(screen);
+        self.pace.lock().composed(began, Instant::now());
         Composed::Frame
     }
 }
@@ -130,7 +157,7 @@ impl DisplayThread {
     /// Start frames every `period` on the refresh thread of `sink`'s display.
     pub fn spawn(clock: Arc<Clock>, handle: DisplayHandle, period: Duration, sink: super::Compositor) -> DisplayThread {
         let head = sink.display().head().clone();
-        let scan = Arc::new(Scan { clock, handle, sink: Mutex::new(sink) });
+        let scan = Arc::new(Scan { clock, handle, sink: Mutex::new(sink), pace: Mutex::default() });
         let weak: std::sync::Weak<dyn Head> = Arc::downgrade(&(scan.clone() as Arc<dyn Head>));
         head.attach(weak);
         if period != FRAME_PERIOD {
@@ -168,6 +195,19 @@ mod tests {
     use crate::tests::{test_cfg, TestHost};
     use crate::{Kona, Reply};
     use crate::traits::{Device, BUS_OK};
+
+    #[test]
+    fn a_slow_composition_is_followed_by_a_rest_and_a_quick_one_is_not() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let mut p = Pace::default();
+        assert!(!p.resting(t), "the first frame is composed at once");
+        p.composed(t, t + ms(2));
+        assert!(!p.resting(t + ms(2)));
+        p.composed(t, t + ms(10));
+        assert!(p.resting(t + ms(39)) && !p.resting(t + ms(40)), "three times as long as it took");
+        p.composed(t, t + ms(900));
+        assert!(p.resting(t + ms(999)) && !p.resting(t + ms(1000)), "never more than a tenth of a second");
+    }
 
     const INT_ENABLE: u64 = 0x800230;
     const INT_CAUSE: u64 = 0x800238;

@@ -19,6 +19,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Onyx2: objects coloured per vertex keep their colours under lighting (OpenGL Performer's town had grey grass), and
   windows on the 30-bit TrueColor visual, such as NEdit's, are no longer black.
+- Onyx2: 3D drawing is faster, and a slow host spends far less of its time putting the picture together while a program
+  draws.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
   cores an unset `[graphics] threads` runs one fewer draw thread: both leave a small 2-core machine's cores for the guest.
 
