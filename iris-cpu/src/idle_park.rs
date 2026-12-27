@@ -294,6 +294,14 @@ fn parse_loop(text: &str) -> [(u64, u64); 2] {
     }
 }
 
+/// The first range of `IRIS_IDLE_LOOP` as (start, length), (0, 0) without one.
+pub fn named_loop() -> (u64, u64) {
+    iris_env::IDLE_LOOP.get().map_or((0, 0), |t| {
+        let [(lo, hi), _] = parse_loop(&t);
+        (lo, hi - lo)
+    })
+}
+
 /// What to do with the current sample window.
 pub enum IdleDecision {
     /// Keep executing: no idle cluster detected, or an interrupt is ready to
