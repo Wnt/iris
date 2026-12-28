@@ -2115,6 +2115,13 @@ impl MipsCore {
                         self.cpu_id,
                         &self.parking,
                     );
+                    // Paid: the window now starts behind this deadline. A
+                    // guest that acknowledges by writing the same Compare
+                    // again without reading Count (IRIX 4.0.5 writes 0, and
+                    // its last read lies before the wrap) would otherwise be
+                    // owed it again on every write, an interrupt storm of
+                    // ten seconds at each wrap of Count.
+                    self.count_last_guest_read = compare_u32;
                 }
 
                 // Cases 2 and 4 are deadlines: they set the clock's rate.
@@ -2915,6 +2922,25 @@ mod ip7_ticket_tests {
             core.hot.interrupts.load(Ordering::SeqCst) as u32 & CAUSE_IP7, 0,
             "a deadline between the last read and Count is owed across a wrap"
         );
+    }
+
+    /// IRIX 4.0.5 leaves Compare at 0 and acknowledges the match at each wrap
+    /// of Count by writing 0 again, without a read of Count since before the
+    /// wrap. A missed deadline is owed once, not on every such write; the
+    /// next one, still ahead of what was paid, is owed as before.
+    #[test]
+    fn a_missed_deadline_is_owed_once() {
+        let ip7 = |c: &MipsCore| c.hot.interrupts.load(Ordering::SeqCst) as u32 & CAUSE_IP7 != 0;
+        let mut core = core_past_its_compare();
+        core.write_cp0(9, 0xFFFF_FF00);
+        advance_count(&mut core, 1_000_000);
+        core.count_last_guest_read = 0xFFFF_FF80;
+        core.write_cp0(11, 0);
+        assert!(ip7(&core), "the first write finds the deadline missed");
+        core.write_cp0(11, 0);
+        assert!(!ip7(&core), "the second is its acknowledgement");
+        core.write_cp0(11, 0x10);
+        assert!(ip7(&core), "a later deadline that Count has passed is still owed");
     }
 
     /// With `count_write_samples`, a Count write is the reference a later

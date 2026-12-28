@@ -621,11 +621,10 @@ impl Mec {
                      hx(&frame[..6.min(frame.len())]), hx(&frame[6.min(frame.len())..12.min(frame.len())]));
     }
 
-    /// Whether the receive filter takes a frame to `dst`.
-    fn accepts(s: &State, dst: &[u8]) -> bool {
-        if dst.len() < 6 {
-            return false;
-        }
+    /// Whether the receive filter takes `frame`.
+    fn accepts(s: &State, frame: &[u8]) -> bool {
+        // The address is the frame's first six bytes.
+        let Some(dst) = frame.get(..6) else { return false };
         let filter = s.mac_control & bits::MAC_FILTER_MASK;
         if filter == bits::MAC_FILTER_PROMISC {
             return true;
@@ -638,7 +637,7 @@ impl Mec {
             return filter == bits::MAC_FILTER_MATCHMULTI || filter == bits::MAC_FILTER_ALLMULTI;
         }
         let station = s.station.to_be_bytes();
-        dst[..6] == station[2..8]
+        *dst == station[2..8]
     }
 
     /// Take frames from the backend into the buffers the driver has handed
@@ -926,6 +925,30 @@ mod tests {
         let (dst, _) = mec();
         dst.load_state(&v1).expect("load_state");
         assert_eq!(v1, dst.save_state(), "Mec save_state mismatch after load_state round-trip");
+    }
+
+    /// The filter sees the whole frame, so only its first six bytes are the
+    /// destination: an ARP request is a broadcast whatever follows.
+    #[test]
+    fn a_broadcast_frame_passes_every_filter() {
+        let (m, _) = mec();
+        let mut st = m.st.lock().unwrap();
+        st.station = 0x0800_6912_3456;
+        let frame = |dst: [u8; 6]| {
+            let mut f = vec![0u8; 60];
+            f[..6].copy_from_slice(&dst);
+            f[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+            f[12..14].copy_from_slice(&[0x08, 0x06]);
+            f
+        };
+        for filter in [0, bits::MAC_FILTER_MATCHMULTI, bits::MAC_FILTER_ALLMULTI, bits::MAC_FILTER_PROMISC] {
+            st.mac_control = filter;
+            assert!(Mec::accepts(&st, &frame([0xff; 6])), "broadcast, filter {filter:#x}");
+            assert!(Mec::accepts(&st, &frame([0x08, 0, 0x69, 0x12, 0x34, 0x56])), "station, filter {filter:#x}");
+        }
+        st.mac_control = 0;
+        assert!(!Mec::accepts(&st, &frame([0x01, 0, 0x5e, 0, 0, 1])), "a multicast nobody asked for");
+        assert!(!Mec::accepts(&st, &frame([0x08, 0, 0x69, 0x12, 0x34, 0x57])), "another station");
     }
 
     #[test]

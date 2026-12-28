@@ -118,8 +118,8 @@ references as `clanker/...`.
 
 Start with `debug.md`. In short:
 
-- The monitor listens on `127.0.0.1:8888` (`monitor_port`). `tools/mon.py
-  "cmd" ...` runs commands from a shell; `help` lists what the running build
+- The monitor listens on `127.0.0.1:8888` (`monitor_port`). `IRIS_MON_PORT=8888
+  tools/mon.py "cmd" ...` runs commands from a shell (it takes no default port); `help` lists what the running build
   registered.
 - `clanker/iris_mcp.py` wraps the monitor as MCP tools (registers, memory,
   breakpoints, stepping, disassembly, TLB, symbols, IRIX eframes and kernel

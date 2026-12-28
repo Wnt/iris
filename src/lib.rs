@@ -183,6 +183,7 @@ pub mod tree;
 pub mod identity;
 #[macro_use]
 pub mod devlog;
+pub mod drive_motion;
 pub use iris_mem::ppmem;
 pub mod memory_map;
 pub mod machine;

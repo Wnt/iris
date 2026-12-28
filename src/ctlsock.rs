@@ -76,6 +76,16 @@
 //! **`ERR kbdoff` / `ERR mouseoff`** rather than a lying `OK`, so a rig cannot
 //! look healthy while the guest ignores every verb.
 //!
+//! ## The drives' lamps and arms
+//!
+//! `LAMPS` asks to be told, on this connection, what the disk drives do:
+//!
+//!   EV LAMP <hd|cd> <1|0>
+//!   EV DRIVE <ms> hd seek <from> <to>
+//!
+//! Places are 1/1024 of the disk (`drive_motion.rs`). The museum lights the
+//! lamp of the machine's model and plays the sound of the arm by these.
+//!
 //! ## Env
 //!
 //! | knob | default | meaning |
@@ -83,6 +93,7 @@
 //! | `IRIS_CTL_SOCK` | *(unset)* | listener path; unset => module off entirely |
 //! | `IRIS_CTL_SCREEN` | *(from VC2)* | `WxH` clamp surface + `screen=` in HELLO |
 //! | `IRIS_CTL_CAL_X` / `_Y` | `-31` | cursor register -> pixel calibration |
+//! | `IRIS_CTL_ARROW_X` / `_Y` | `0` | the arrow's hot spot, on boards that track their own cursor |
 //! | `IRIS_CTL_DEADBAND` | `1` | MOVEA convergence deadband, px |
 //! | `IRIS_CTL_MOVE_STEP` | `96` | pacing budget, counts per window per axis |
 //! | `IRIS_CTL_MOVE_WINDOW` | `10` | pacing window, wall ms (PS/2 samples at 100 Hz) |
@@ -174,6 +185,7 @@ fn env_bool(name: &str, default: bool) -> bool {
 #[derive(Clone, Copy)]
 struct Cfg {
     cal_x: i32,
+    arrow: (i32, i32),
     cal_y: i32,
     deadband: i32,
     move_step: i32,
@@ -193,6 +205,7 @@ impl Cfg {
     fn from_env() -> Self {
         Self {
             cal_x: env_i64("IRIS_CTL_CAL_X", -31) as i32,
+            arrow: (env_i64("IRIS_CTL_ARROW_X", 0) as i32, env_i64("IRIS_CTL_ARROW_Y", 0) as i32),
             cal_y: env_i64("IRIS_CTL_CAL_Y", -31) as i32,
             deadband: env_i64("IRIS_CTL_DEADBAND", 1).max(0) as i32,
             move_step: env_i64("IRIS_CTL_MOVE_STEP", 96).clamp(1, 255) as i32,
@@ -321,9 +334,11 @@ struct Target {
 }
 
 /// The cursor's hot spot, tracked from the changes the VC2 books
-/// (`CursorSwaps`): the registers place the picture, and the pointer is this
-/// far into it. The arrow the golden parks has its hot spot at 0,0, so a
-/// change back to that picture also clears any error picked up on the way.
+/// (`CursorTrack`): the registers place the picture, and the pointer is this
+/// far into it. The arrow the golden parks has its hot spot at `rest` (0,0
+/// but for GR2, where IRIX 4.0.5's X server puts pictures at the right of the
+/// 32 columns), so a change back to that picture also clears any error picked
+/// up on the way.
 #[derive(Clone, Default)]
 struct HotSpot {
     x: i32,
@@ -337,6 +352,7 @@ struct HotSpot {
     picture: u64,
     /// Hot spots measured at rest ([`Reckon`]), by picture.
     known: HashMap<u64, (i32, i32)>,
+    rest: (i32, i32),
 }
 
 impl HotSpot {
@@ -344,7 +360,8 @@ impl HotSpot {
     fn follow(&mut self, s: &CursorTrack) -> bool {
         if self.epoch != Some(s.epoch) {
             // A restore, or the first look: whatever is up now is the arrow.
-            *self = HotSpot { epoch: Some(s.epoch), arrow: s.picture, picture: s.picture, ..HotSpot::default() };
+            let (x, y) = self.rest;
+            *self = HotSpot { x, y, epoch: Some(s.epoch), arrow: s.picture, picture: s.picture, rest: self.rest, ..HotSpot::default() };
         }
         if self.seq == s.seq {
             return false;
@@ -353,7 +370,7 @@ impl HotSpot {
         (self.seq, self.dx, self.dy) = (s.seq, s.dx, s.dy);
         self.picture = s.picture;
         if s.picture == self.arrow {
-            (self.x, self.y) = (0, 0);
+            (self.x, self.y) = self.rest;
         } else if let Some(&at) = self.known.get(&s.picture) {
             (self.x, self.y) = at;
         } else {
@@ -515,6 +532,8 @@ struct Counters {
 struct Conn {
     id: u64,
     out: Mutex<UnixStream>,
+    /// Asked for `LAMPS`.
+    lamps: AtomicBool,
 }
 
 struct Shared {
@@ -578,6 +597,14 @@ impl Shared {
     }
     fn emit_ev(&self, line: &str) {
         self.send_to(0, &format!("EV {}\n", line));
+    }
+    /// To those who asked for `LAMPS`.
+    fn emit_lamps(&self, lines: &str) {
+        for c in self.conns.lock().iter().filter(|c| c.lamps.load(Ordering::Relaxed)) {
+            let mut s = c.out.lock();
+            let _ = s.write_all(lines.as_bytes());
+            let _ = s.flush();
+        }
     }
     fn trace(&self, line: &str) {
         if self.cfg.trace {
@@ -736,6 +763,7 @@ fn accept_loop(shared: Arc<Shared>, listener: UnixListener) {
         let c = Arc::new(Conn {
             id,
             out: Mutex::new(stream),
+            lamps: AtomicBool::new(false),
         });
         {
             let mut s = c.out.lock();
@@ -825,7 +853,14 @@ struct Engine {
     last_cur: (i32, i32),
     hot: HotSpot,
     reckon: Reckon,
+    /// The lamps of the disk and of the CD drive: when each goes out.
+    lamps: [Option<Instant>; 2],
 }
+
+/// The lamps' names on the wire, in the order of [`Engine::lamps`].
+const LAMPS: [&str; 2] = ["hd", "cd"];
+/// How long a lamp stays lit after the drive's last command.
+const LAMP_HOLD: Duration = Duration::from_millis(60);
 
 fn engine_loop(shared: Arc<Shared>) {
     let cfg = shared.cfg;
@@ -846,8 +881,9 @@ fn engine_loop(shared: Arc<Shared>) {
         next_stat: now + cfg.stat_period,
         next_round: now,
         last_cur: (0, 0),
-        hot: HotSpot::default(),
+        hot: HotSpot { rest: cfg.arrow, ..HotSpot::default() },
         reckon: Reckon::default(),
+        lamps: [None; 2],
     };
     let tick = cfg.move_window.min(Duration::from_millis(5));
     while !e.shared.stop.load(Ordering::Acquire) {
@@ -865,6 +901,7 @@ fn engine_loop(shared: Arc<Shared>) {
         e.step_bleed();
         e.step_flight();
         e.step_btns();
+        e.step_lamps();
         e.step_stats();
         thread::sleep(tick);
     }
@@ -1216,6 +1253,18 @@ impl Engine {
                 // SYNC ack is a real barrier.
                 self.shared.reply_ok(&ack, "");
             }
+            "LAMPS" => {
+                if let Some(conn) = self.shared.conns.lock().iter().find(|x| x.id == cmd.conn) {
+                    conn.lamps.store(true, Ordering::Relaxed);
+                }
+                crate::drive_motion::listen(true);
+                self.shared.reply_ok(&ack, "");
+                // A lamp that is lit already is told to who comes now.
+                let lit: String = (0..2).filter(|&i| self.lamps[i].is_some()).map(|i| format!("EV LAMP {} 1\n", LAMPS[i])).collect();
+                if !lit.is_empty() {
+                    self.shared.send_to(cmd.conn, &lit);
+                }
+            }
             // ---- the reset plane, on this same socket ----------------
             // `SAVEST` `LOADST` `RESET` `FBSYNC` `CKPT` are `kh_ctl`'s, taken
             // through the merge hook it documents. They are applied HERE, on
@@ -1498,6 +1547,35 @@ impl Engine {
         }
     }
 
+    /// Tells what the drives have done since the last tick.
+    fn step_lamps(&mut self) {
+        use std::fmt::Write as _;
+        let heard = crate::drive_motion::take();
+        if heard.is_empty() && self.lamps == [None; 2] {
+            return;
+        }
+        let now = Instant::now();
+        let mut out = String::new();
+        for a in heard {
+            let lamp = usize::from(a.cdrom);
+            if self.lamps[lamp].replace(now + LAMP_HOLD).is_none() {
+                let _ = writeln!(out, "EV LAMP {} 1", LAMPS[lamp]);
+            }
+            if let (false, Some((from, to))) = (a.cdrom, a.seek) {
+                let _ = writeln!(out, "EV DRIVE {} hd seek {from} {to}", a.ms);
+            }
+        }
+        for (lamp, until) in self.lamps.iter_mut().enumerate() {
+            if until.is_some_and(|t| t <= now) {
+                *until = None;
+                let _ = writeln!(out, "EV LAMP {} 0", LAMPS[lamp]);
+            }
+        }
+        if !out.is_empty() {
+            self.shared.emit_lamps(&out);
+        }
+    }
+
     fn step_stats(&mut self) {
         if Instant::now() < self.next_stat {
             return;
@@ -1578,8 +1656,12 @@ mod tests {
 
     #[test]
     fn the_hot_spot_follows_cursor_changes() {
-        let mut s = CursorTrack::default();
-        s.picture = 7;
+        let up = |epoch| {
+            let mut t = CursorTrack::default();
+            (t.epoch, t.picture) = (epoch, 7);
+            t
+        };
+        let mut s = up(0);
         let mut h = HotSpot::default();
         assert!(!h.follow(&s));
         (s.seq, s.dx, s.dy, s.picture) = (1, -15, -14, 8);
@@ -1593,10 +1675,17 @@ mod tests {
         h.follow(&s);
         assert_eq!((h.x, h.y), (8, 8));
         // A restore starts over with the picture it brought.
-        s = CursorTrack::default();
-        (s.epoch, s.picture) = (1, 7);
+        s = up(1);
         h.follow(&s);
         assert_eq!((h.x, h.y), (0, 0));
+        // An arrow whose hot spot is not at the corner.
+        h.rest = (17, 1);
+        s = up(2);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (17, 1));
+        (s.seq, s.dx, s.dy, s.picture) = (1, -6, -6, 8);
+        h.follow(&s);
+        assert_eq!((h.x, h.y), (23, 7));
     }
 
     #[test]

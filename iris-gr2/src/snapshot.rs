@@ -349,6 +349,7 @@ impl Gr2 {
             }
             live_re3.reset_telemetry();
         }
+        self.cursor_restored();
         self.hq_fifo.reset();
         self.re3_fifo.reset();
         self.fin3_pending.store(0, Ordering::Release);

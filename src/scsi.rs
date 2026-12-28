@@ -547,6 +547,7 @@ impl ScsiDevice {
         }
         if let Some(a) = &self.activity {
             a.read(data.len() as u64);
+            a.arm.went(lba, count as u64, last_lba, self.is_cdrom());
         }
         Ok(ScsiResponse {
             status: 0x00,
@@ -613,6 +614,7 @@ impl ScsiDevice {
 
         if let Some(a) = &self.activity {
             a.write(data.len() as u64);
+            a.arm.went(lba, count as u64, total, self.is_cdrom());
         }
         Ok(ScsiResponse {
             status: 0x00,

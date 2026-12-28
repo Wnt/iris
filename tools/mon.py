@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Run monitor commands on a running iris (127.0.0.1:8888) and print the output.
+"""Run monitor commands on a running iris (127.0.0.1) and print the output.
 
-    tools/mon.py "mgras status" "rss regs"
+    IRIS_MON_PORT=8888 tools/mon.py "mgras status" "rss regs"
 
 Each argument is one command; outputs are printed in order, separated by a
-"== cmd" header when there is more than one. Set IRIS_MON_PORT to reach an
-iris whose monitor_port is not 8888.
+"== cmd" header when there is more than one. IRIS_MON_PORT must name the
+monitor_port of the machine meant: several run side by side on one host, and
+a default port reached somebody else's.
 """
 import os
 import re
@@ -13,8 +14,16 @@ import socket
 import sys
 
 
+def named_port():
+    port = os.environ.get("IRIS_MON_PORT", "")
+    if not port.isdigit():
+        sys.exit("mon.py: set IRIS_MON_PORT to the machine's monitor_port")
+    return int(port)
+
+
 class Monitor:
-    def __init__(self, host="127.0.0.1", port=8888, timeout=60):
+    def __init__(self, host="127.0.0.1", port=None, timeout=60):
+        port = port or named_port()
         self.s = socket.create_connection((host, port), timeout=timeout)
         self.buf = b""
         self._until_prompt()
@@ -39,7 +48,7 @@ def main():
     if not cmds:
         print(__doc__.strip())
         return 2
-    m = Monitor(port=int(os.environ.get("IRIS_MON_PORT", "8888")))
+    m = Monitor()
     for c in cmds:
         if len(cmds) > 1:
             print(f"== {c}")

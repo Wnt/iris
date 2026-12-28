@@ -189,6 +189,8 @@ pub struct Gr2 {
     pf_wait: crate::PfLevel,
     pf_fifo_full: crate::PfLevel,
     regs: UnsafeCell<Gr2Regs>,
+    /// kernel-hive: the cursor followed for its hotspot (zero-valid, like the rest).
+    cursor: Mutex<crate::gfx_display::CursorTrack>,
     re3: UnsafeCell<Re3>,
     hq_engine: UnsafeCell<Hq2Engine>,
     /// Finish / 2D sync tokens (0x0A3, 0x155) the CPU has queued that the HQ2
@@ -742,7 +744,9 @@ impl Gr2 {
             }
             0x6c000..0x6c010 => r.bdvers_w[((off - BDVERS) >> 2) as usize] = val,
             0x6c040..0x6c060 => {
+                let at = r.vc1.addr;
                 r.vc1.write(off & 0x1c, val);
+                r.vc1.follow_cursor(off & 0x1c, at, &mut self.cursor.lock());
                 self.head.damage();
             }
             0x6c0a0..0x6c100 => {
@@ -1131,6 +1135,9 @@ impl crate::gfx_display::GfxDisplay for Gr2 {
     fn frame_pending(&self) -> bool { self.head.frame_pending() }
     fn set_capture(&self, on: bool) { self.head.set_capture(on); }
     fn cycles(&self) -> CyclesPtr { self.status.cycles() }
+    fn cursor_track(&self) -> Option<crate::gfx_display::CursorTrack> {
+        Some(*self.cursor.lock())
+    }
     fn hw_cursor(&self) -> Option<crate::gfx_display::HwCursor> {
         // A racy read of the registers, as the display thread's compose does.
         let vc1 = &self.regs().vc1;
@@ -1383,6 +1390,7 @@ impl Saveable for Gr2 {
                 (d.readmask, d.blinkmask, d.cmd, d.test) = (c[0], c[1], c[2], c[3]);
             }
         }
+        self.cursor_restored();
         self.head.damage();
         Ok(())
     }
@@ -1396,6 +1404,15 @@ const FIN2_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 fn fin2_clock() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+impl Gr2 {
+    /// kernel-hive: the registers were replaced wholesale.
+    fn cursor_restored(&self) {
+        let vc1 = &self.regs().vc1;
+        let (x, y) = vc1.cursor_pos();
+        self.cursor.lock().restored(x, y, vc1.cursor_key());
+    }
 }
 
 fn is_fin3_token(idx: u32) -> bool {

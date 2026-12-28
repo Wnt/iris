@@ -1271,6 +1271,10 @@ pub struct MipsExecutor<T: Tlb, C: CpuModel> {
     /// short loop).
     #[cfg(feature = "jitv2")]
     pub jitv2_inline_compile: bool,
+    /// kernel-hive: start and length of `IRIS_IDLE_LOOP`'s first range, which
+    /// [`step_jit`](Self::step_jit) leaves to the interpreter (0, 0: none).
+    #[cfg(feature = "jitv2")]
+    idle_loop: (u64, u64),
     /// Scratch analyzer for `jitv2_inline_compile`'s synchronous path — same
     /// `comp::handle_request` compile sequence the real async compile-thread
     /// runs, just called directly on the CPU thread. Kept alive across calls
@@ -3107,6 +3111,10 @@ impl<T: Tlb, C: CpuModel> MipsExecutor<T, C> {
             // refusal) so this can never be flipped back to `false` live either.
             #[cfg(feature = "jitv2")]
             jitv2_inline_compile: cfg!(feature = "jitv2_lockstep"),
+            #[cfg(all(feature = "jitv2", feature = "idle-pause"))]
+            idle_loop: crate::idle_park::named_loop(),
+            #[cfg(all(feature = "jitv2", not(feature = "idle-pause")))]
+            idle_loop: (0, 0),
             #[cfg(feature = "jitv2")]
             jitv2_inline_analyzer: crate::jitv2::analyzer::Analyzer::with_isa(C::MIPS4),
             // IRIS_JIT_DISPATCH=off starts with the JIT dispatch gate shut: the
@@ -4479,6 +4487,13 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             let page = unsafe { &*self.pcp };
             let entry_offset = ((pc & 0xFFF) >> 2) as usize;
             'gate: {
+            // kernel-hive: the named idle loop. One that fits in a region
+            // (IRIX 4.0.5's polls two words) spins there until an interrupt
+            // and never shows `idle_park` a sample of itself, so the CPU
+            // never parked. The clock handler's `eret` lands here.
+            if pc.wrapping_sub(self.idle_loop.0) < self.idle_loop.1 {
+                break 'gate self.step_int_pretranslated(pc, t);
+            }
             if trigger || page.is_published(entry_offset) {
                 if page.is_runnable(entry_offset) {
                     let status = self.jit_entry_fetch(pc, t.is_cached());
