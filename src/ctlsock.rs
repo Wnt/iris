@@ -76,6 +76,16 @@
 //! **`ERR kbdoff` / `ERR mouseoff`** rather than a lying `OK`, so a rig cannot
 //! look healthy while the guest ignores every verb.
 //!
+//! ## The drives' lamps and arms
+//!
+//! `LAMPS` asks to be told, on this connection, what the disk drives do:
+//!
+//!   EV LAMP <hd|cd> <1|0>
+//!   EV DRIVE <ms> hd seek <from> <to>
+//!
+//! Places are 1/1024 of the disk (`drive_motion.rs`). The museum lights the
+//! lamp of the machine's model and plays the sound of the arm by these.
+//!
 //! ## Env
 //!
 //! | knob | default | meaning |
@@ -446,6 +456,8 @@ struct Counters {
 struct Conn {
     id: u64,
     out: Mutex<UnixStream>,
+    /// Asked for `LAMPS`.
+    lamps: AtomicBool,
 }
 
 struct Shared {
@@ -509,6 +521,14 @@ impl Shared {
     }
     fn emit_ev(&self, line: &str) {
         self.send_to(0, &format!("EV {}\n", line));
+    }
+    /// To those who asked for `LAMPS`.
+    fn emit_lamps(&self, lines: &str) {
+        for c in self.conns.lock().iter().filter(|c| c.lamps.load(Ordering::Relaxed)) {
+            let mut s = c.out.lock();
+            let _ = s.write_all(lines.as_bytes());
+            let _ = s.flush();
+        }
     }
     fn trace(&self, line: &str) {
         if self.cfg.trace {
@@ -667,6 +687,7 @@ fn accept_loop(shared: Arc<Shared>, listener: UnixListener) {
         let c = Arc::new(Conn {
             id,
             out: Mutex::new(stream),
+            lamps: AtomicBool::new(false),
         });
         {
             let mut s = c.out.lock();
@@ -755,7 +776,14 @@ struct Engine {
     next_round: Instant,
     last_cur: (i32, i32),
     hot: HotSpot,
+    /// The lamps of the disk and of the CD drive: when each goes out.
+    lamps: [Option<Instant>; 2],
 }
+
+/// The lamps' names on the wire, in the order of [`Engine::lamps`].
+const LAMPS: [&str; 2] = ["hd", "cd"];
+/// How long a lamp stays lit after the drive's last command.
+const LAMP_HOLD: Duration = Duration::from_millis(60);
 
 fn engine_loop(shared: Arc<Shared>) {
     let cfg = shared.cfg;
@@ -777,6 +805,7 @@ fn engine_loop(shared: Arc<Shared>) {
         next_round: now,
         last_cur: (0, 0),
         hot: HotSpot::default(),
+        lamps: [None; 2],
     };
     let tick = cfg.move_window.min(Duration::from_millis(5));
     while !e.shared.stop.load(Ordering::Acquire) {
@@ -794,6 +823,7 @@ fn engine_loop(shared: Arc<Shared>) {
         e.step_bleed();
         e.step_flight();
         e.step_btns();
+        e.step_lamps();
         e.step_stats();
         thread::sleep(tick);
     }
@@ -1130,6 +1160,18 @@ impl Engine {
                 // SYNC ack is a real barrier.
                 self.shared.reply_ok(&ack, "");
             }
+            "LAMPS" => {
+                if let Some(conn) = self.shared.conns.lock().iter().find(|x| x.id == cmd.conn) {
+                    conn.lamps.store(true, Ordering::Relaxed);
+                }
+                crate::drive_motion::listen(true);
+                self.shared.reply_ok(&ack, "");
+                // A lamp that is lit already is told to who comes now.
+                let lit: String = (0..2).filter(|&i| self.lamps[i].is_some()).map(|i| format!("EV LAMP {} 1\n", LAMPS[i])).collect();
+                if !lit.is_empty() {
+                    self.shared.send_to(cmd.conn, &lit);
+                }
+            }
             // ---- the reset plane, on this same socket ----------------
             // `SAVEST` `LOADST` `RESET` `FBSYNC` `CKPT` are `kh_ctl`'s, taken
             // through the merge hook it documents. They are applied HERE, on
@@ -1401,6 +1443,35 @@ impl Engine {
                 self.start_flight(t);
                 return; // a later edge waits for this target in turn
             }
+        }
+    }
+
+    /// Tells what the drives have done since the last tick.
+    fn step_lamps(&mut self) {
+        use std::fmt::Write as _;
+        let heard = crate::drive_motion::take();
+        if heard.is_empty() && self.lamps == [None; 2] {
+            return;
+        }
+        let now = Instant::now();
+        let mut out = String::new();
+        for a in heard {
+            let lamp = usize::from(a.cdrom);
+            if self.lamps[lamp].replace(now + LAMP_HOLD).is_none() {
+                let _ = writeln!(out, "EV LAMP {} 1", LAMPS[lamp]);
+            }
+            if let (false, Some((from, to))) = (a.cdrom, a.seek) {
+                let _ = writeln!(out, "EV DRIVE {} hd seek {from} {to}", a.ms);
+            }
+        }
+        for (lamp, until) in self.lamps.iter_mut().enumerate() {
+            if until.is_some_and(|t| t <= now) {
+                *until = None;
+                let _ = writeln!(out, "EV LAMP {} 0", LAMPS[lamp]);
+            }
+        }
+        if !out.is_empty() {
+            self.shared.emit_lamps(&out);
         }
     }
 

@@ -172,6 +172,8 @@ pub struct DiskActivity {
     read_bytes: AtomicU64,
     writes: AtomicU64,
     write_bytes: AtomicU64,
+    /// Where the drive's arm stands.
+    pub arm: crate::drive_motion::Arm,
 }
 
 /// One sample of a [`DiskActivity`].
