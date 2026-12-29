@@ -53,8 +53,9 @@
 //! stream onto the same raster state, not that the board applies that rule to
 //! it). A fill is clipped to the screen, the clip list and the scissor, takes
 //! the context's colour through its write mask and logic operation, and is
-//! refused, counted, if the context is not decoded, targets planes the model
-//! does not yet hold, or finds a destination word wider than the target. The
+//! refused, counted, if the context is not decoded or targets planes the model
+//! does not yet hold. An operation that reads a destination word wider than the target keeps
+//! the word's upper bits (inferred). The
 //! planes not held are the overlays, the popup planes and the display-ID plane,
 //! which the display step takes. The two-buffer RGB form (configuration 4, buffer selector 3)
 //! paints both colour words of a double-buffered window, the word the X path draws and the one
@@ -723,17 +724,16 @@ mod tests {
         assert_eq!((x.fills.bad_context, lit(&s)), (2, 0));
     }
 
-    /// The window manager drags an outline: lines it inverts, and inverts again to take them away. They
-    /// cross windows whose words are wider than the outline's 16-bit context, a TrueColor one's or an
-    /// OpenGL one's with alpha. The inversion changes the bits the context names, and twice leaves
-    /// every word as it was.
+    /// Lines drawn with XOR over every window (`IncludeInferiors` on the root) cross words wider than
+    /// their 16-bit context, a TrueColor window's or an OpenGL one's with alpha. Drawing them again
+    /// leaves every word as it was.
     #[test]
-    fn an_inverted_outline_comes_off_wider_words_too() {
+    fn xoring_wider_words_twice_restores_them() {
         let (mut x, s) = rig();
         let d = Surface::new(&s, 1);
-        let mut invert = GC;
-        invert[9] = 12;
-        x.command(0x129, &invert);
+        let mut xor = GC;
+        xor[9] = 12;
+        x.command(0x129, &xor);
         let words = [0x5a00, 0x12_3456, 0xff80_8080, 0];
         for (px, &w) in words.iter().enumerate() {
             s.write(px as u32, 31, 1, w);

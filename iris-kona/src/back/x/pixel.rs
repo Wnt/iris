@@ -29,9 +29,7 @@
 //! Approximated: the model applies each row as it arrives, where the model
 //! this was taken from stages a batch of writes and commits it at the finish.
 //! The two agree because a logic operation acts on each bit alone, so applying
-//! operations in order gives the staged result. The one difference is that
-//! this model checks the destination before any pixel is written only for
-//! the write in hand, not for the whole batch.
+//! operations in order gives the staged result.
 //!
 //! A window copy (source and destination packing 3, the copy that moves a window) is drawn, for each buffer, under
 //! a context that `Gc::decode_window_copy` reads by its pack code, buffer selector and clip-ignore bits.
@@ -53,10 +51,8 @@
 //! words, a shift and a store per pixel; the row's words are copied once with
 //! a zero after them, so the window never reads past the row. What it still
 //! does per pixel is two bounds-checked word loads and, for a one-bit image, a
-//! skip of each clear bit, which is data and cannot be hoisted. A copy checks
-//! its source (and, for a write that reads its destination, its destination)
-//! in loops of their own and then stores under a logic operation that is a
-//! constant of the row loop. A read hoists the packing out of the pixel loop:
+//! skip of each clear bit, which is data and cannot be hoisted. A copy
+//! stores under a logic operation that is a constant of the row loop. A read hoists the packing out of the pixel loop:
 //! one loop for each of one, two and four bytes. Only `WordArray::store` writes
 //! a pixel.
 
@@ -147,11 +143,9 @@ pub struct PixelCounts {
     pub reads: u64,
     pub finishes: u64,
     /// Writes and copies refused: the context or setup was not understood,
-    /// the target has no store, a copied word was out of range, or the
-    /// window-copy pair.
+    /// the target has no store, or the window-copy pair.
     pub bad_context: u64,
     pub other_target: u64,
-    pub bad_destination: u64,
     pub window_copies: u64,
     /// Reads answered with zeros, and of them frame-buffer word reads.
     pub reads_refused: u64,
@@ -176,7 +170,6 @@ enum Verdict {
     Copied,
     Context,
     Target,
-    Destination,
 }
 
 /// A transfer's state, one per context.
@@ -218,7 +211,6 @@ impl Pixel {
             Verdict::Copied => self.counts.copies += 1,
             Verdict::Context => self.counts.bad_context += 1,
             Verdict::Target => self.counts.other_target += 1,
-            Verdict::Destination => self.counts.bad_destination += 1,
         }
     }
 }
@@ -353,14 +345,15 @@ fn decode_write(raw: &[u32; GC_WORDS], s: &Setup) -> Result<Gc, Status> {
     // A glyph into a 24-bit or 30-bit TrueColor window: the colour bytes ride
     // in words 0 and 1 widened to twelve bits; rewrite them into the form the
     // solid fills use, alpha all ones. The one-bit image sender, which takes a
-    // glyph too big for the glyph sender, sends the same words with the
-    // geometry configuration, 4 (as it does with 0xc for an indexed window).
-    let geometry = raw[GC_FRAMEBUFFER_CONFIG] == 4;
-    if s.src == 4 && (geometry || raw[GC_FRAMEBUFFER_CONFIG] == 0x2804 || raw[GC_FRAMEBUFFER_CONFIG] == 0x3804 || (raw[GC_FRAMEBUFFER_CONFIG] == 0 && raw[GC_OPERATION] == 0x64001)) {
+    // glyph too big for the glyph sender, sends the same words in the geometry
+    // form (as it does for an indexed window).
+    let config = raw[GC_FRAMEBUFFER_CONFIG];
+    let rgb30 = config == 0;
+    let geometry = config == 4 || (rgb30 && raw[GC_OPERATION] == 1);
+    if s.src == 4 && (geometry || config == 0x2804 || config == 0x3804 || (rgb30 && raw[GC_OPERATION] == 0x64001)) {
         if s.dst != 2 || s.shift != 0 || (raw[GC_FOREGROUND_HIGH] & !0xf) != 0xfff0 || raw[GC_BACKGROUND_HIGH] != 0 || raw[GC_BACKGROUND_LOW] != 0 || raw[GC_PIXEL_PACK_CODE] != 0 {
             return Err(bad);
         }
-        let rgb30 = raw[GC_FRAMEBUFFER_CONFIG] == 0;
         let red = (raw[GC_FOREGROUND_LOW] & 0xfff) as u64;
         let green = ((raw[GC_FOREGROUND_LOW] >> 12) & 0xfff) as u64;
         let blue = ((raw[GC_FOREGROUND_HIGH] & 0xf) as u64) << 8 | (raw[GC_FOREGROUND_LOW] >> 24) as u64;
@@ -534,7 +527,10 @@ fn copy_row<const GX: u32>(plan: &Plan<'_>, row: &[u32], spans: &[(i64, i64)], d
         for x in a..c {
             let d = dbase + x as usize;
             // SAFETY: the spans are inside the bounds, which are inside the managed area.
-            unsafe { plan.array.store(d, apply::<GX>(&plan.gc, row[(x - x0) as usize], plan.array.load(d))) };
+            unsafe {
+                let destination = if plan.needs { plan.array.load(d) } else { 0 };
+                plan.array.store(d, apply::<GX>(&plan.gc, row[(x - x0) as usize], destination));
+            }
         }
     }
 }
@@ -568,23 +564,12 @@ fn copy_rows(plan: &Plan<'_>, s: &Setup, [sx, sy, dx, dy]: [i64; 4], spans: &mut
     if i0 >= i1 || j0 >= j1 {
         return Verdict::Done;
     }
-    let mask = plan.gc.width_mask;
-    // Every source word must be in range.
-    for j in j0..j1 {
-        let sbase = (top - (sy + j)) as usize * pitch;
-        for i in i0..i1 {
-            // SAFETY: the rectangle is inside the managed area; i0..i1 and j0..j1 clip it.
-            if unsafe { array.load(sbase + (sx + i) as usize) } > mask {
-                return Verdict::Destination;
-            }
-        }
-    }
     // Rows run away from where an overlapping destination lies.
     for k in j0..j1 {
         let j = if dy > sy { j1 - 1 - (k - j0) } else { k };
         let (sbase, dbase) = ((top - (sy + j)) as usize * pitch, (top - (dy + j)) as usize * pitch);
         row.clear();
-        // SAFETY: as above.
+        // SAFETY: the rectangle is inside the managed area; i0..i1 and j0..j1 clip it.
         row.extend((i0..i1).map(|i| unsafe { array.load(sbase + (sx + i) as usize) }));
         plan.row_spans(dy + j, dx + i0, dx + i1, spans);
         copy_by_op(plan, row, spans, dbase, dx + i0);
@@ -863,17 +848,6 @@ impl XState {
             return Err("payload exceeds the room for it");
         }
         let array = surface.array();
-        let limit = if rgb { 0xff_ffff } else { 0xffff };
-        let at = |c: i64, r: i64| (sh as i64 - 1 - y - r) as usize * array.pitch() + (x + c) as usize;
-        // Every source is checked before any of the reply is made.
-        for r in 0..height {
-            for c in 0..width {
-                // SAFETY: the rectangle is inside the managed area.
-                if unsafe { array.load(at(c, r)) } > limit {
-                    return Err("source is not main-plane colour");
-                }
-            }
-        }
         let mut data = vec![0u8; pitch * height as usize];
         macro_rules! rows {
             ($b:literal, $pack:expr) => {
@@ -889,7 +863,7 @@ impl XState {
             };
         }
         match bytes {
-            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&word.to_be_bytes())),
+            4 => rows!(4, |word: u32, px: &mut [u8]| px.copy_from_slice(&(word & 0xff_ffff).to_be_bytes())),
             2 => rows!(2, |word: u32, px: &mut [u8]| px.copy_from_slice(&(((word >> 4) & 0xfff) as u16).to_be_bytes())),
             _ => rows!(1, |word: u32, px: &mut [u8]| px[0] = (word >> 8) as u8),
         }
@@ -897,9 +871,9 @@ impl XState {
     }
 
     /// 0x137: copy a rectangle inside the store under the context's logic
-    /// operation, clipped to the clip list and scissor. Every source word is
-    /// checked first, and rows run in the order that keeps an overlapping
-    /// source whole.
+    /// operation, clipped to the clip list and scissor. Rows run in the order
+    /// that keeps an overlapping source whole. The bits of a
+    /// source word above the target's are not copied.
     fn pixel_copy(&mut self, surface: &Surface<'_>, args: &[u32]) {
         let Ok(&[sx, sy, dx, dy]) = <&[u32; 4]>::try_from(args) else {
             self.pixel.counts.bad_context += 1;
@@ -1132,7 +1106,6 @@ mod tests {
         s.write(1, 31, 1, 0x1_0000);
         write(&mut x, &s, [0, 0, 1, 8, 2, 1, 0], (0, 0), &[0x0202_0000]);
         assert_eq!(row(&s, 0, 2), [0xab00, 0x1_0000]);
-        assert_eq!(x.pixel_counts().bad_destination, 0);
         // XOR (operation 6) with the full mask reads the destination too.
         let mut gc = INDEX;
         gc[9] = 12;
@@ -1182,7 +1155,7 @@ mod tests {
         assert_eq!([popup(&s, 4, 2), popup(&s, 5, 2), popup(&s, 6, 2), popup(&s, 7, 2)], [1, 2, 3, 0]);
         assert_eq!(row(&s, 2, 8), [0; 8], "the main plane is not written");
         let c = x.pixel_counts();
-        assert_eq!((c.writes, c.other_target, c.bad_context, c.bad_destination), (1, 0, 0, 0));
+        assert_eq!((c.writes, c.other_target, c.bad_context), (1, 0, 0));
     }
 
     /// A one-bit glyph into the popup planes (a menu entry's text) paints the
@@ -1197,6 +1170,22 @@ mod tests {
         assert_eq!(row(&s, 3, 10), [0; 10], "the main plane is not written");
         let c = x.pixel_counts();
         assert_eq!((c.writes, c.other_target, c.bad_context), (1, 0, 0));
+    }
+
+    /// A glyph too big for the glyph sender comes through the one-bit image sender, in the geometry form
+    /// (words from the X server of IRIX 6.5.30, for a 24-bit and a 30-bit window). It paints the colour
+    /// and leaves the clear bits.
+    #[test]
+    fn a_big_glyph_lands_in_a_true_colour_window() {
+        for config in [4, 0] {
+            for (high, low, want) in [(0xfff0, 0, 0u32), (0xffff, 0xffff_ffff, 0xff_ffff), (0xfff0, 0x0000_0fff, 0xff_0000)] {
+                let (mut x, s) = rig(&[high, low, 0, 0, 0xff_ffff, 0xff_ffff, config, 1, 1, 6, 0, 0, 0]);
+                s.write(1, 31, 1, 0x12_3456);
+                write(&mut x, &s, [0, 4, 2, 0, 3, 1, 0], (0, 0), &[0xa000_0000]);
+                assert_eq!(x.pixel_counts().bad_context, 0);
+                assert_eq!([at(&s, 0, 0), at(&s, 1, 0), at(&s, 2, 0)], [want, 0x12_3456, want]);
+            }
+        }
     }
 
     /// The DMA bit of the mode word sends the rows by DMA: the write waits for
@@ -1244,8 +1233,8 @@ mod tests {
         assert_eq!(x.pixel_counts().copies, 3);
     }
 
-    /// A copy is clipped, refuses the window-copy pair and a source word too
-    /// wide for the target, and an RGB window copies as 24-bit words.
+    /// A copy is clipped, takes the target's bits of a wider source word, refuses
+    /// the window-copy pair, and an RGB window copies as 24-bit words.
     #[test]
     fn a_copy_is_clipped_and_refuses_what_it_cannot_draw() {
         let (mut x, s) = rig(&INDEX);
@@ -1258,12 +1247,13 @@ mod tests {
         x.command(0x12b, &[1, 0, 0, 32, 32]);
         s.write(0, 31, 1, 0x1_0000);
         cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 4, 0]);
-        assert_eq!((at(&s, 4, 0), x.pixel_counts().bad_destination), (0, 1));
+        assert_eq!((at(&s, 4, 0), x.pixel_counts().copies), (0, 2), "the bits above the target's are not copied");
         cmd(&mut x, &s, X_PIXEL_SETUP, &[1, 3, 3, 0, 2, 1, 0]);
         cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 4, 0]);
         assert_eq!(x.pixel_counts().window_copies, 1);
         let (mut x, s) = rig(&RGB);
-        s.write(0, 31, 1, 0xab_cdef);
+        s.write(0, 31, 1, 0x80ab_cdef);
+        s.write(5, 31 - 5, 1, 0x4011_2233);
         cmd(&mut x, &s, X_PIXEL_SETUP, &[1, 2, 2, 0, 1, 1, 0]);
         cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 5, 5]);
         assert_eq!(at(&s, 5, 5), 0xab_cdef);
@@ -1273,22 +1263,8 @@ mod tests {
     const WINDOW_FRONT: [u32; 13] = [0, 0, 0, 0, 0xff_ffff, 0xff_ffff, 0x2804, 0x7c001, 1, 6, 17, 0, 0];
     const WINDOW_BACK: [u32; 13] = [0, 0, 0, 0, 0xff_ffff, 0xff_ffff, 0x3804, 0xbc002, 1, 6, 17, 0, 0];
 
-    /// A glyph too big for the glyph sender comes through the one-bit image sender, under the geometry
-    /// configuration: a letter of 43 points or more in a TrueColor window (words from OpenOffice 1.0.3
-    /// under IRIX 6.5.30). It paints the colour and leaves the clear bits.
-    #[test]
-    fn a_big_glyph_lands_in_a_true_colour_window() {
-        for (high, low, want) in [(0xfff0, 0, 0u32), (0xffff, 0xffff_ffff, 0xff_ffff), (0xfff0, 0x0000_0fff, 0xff_0000)] {
-            let (mut x, s) = rig(&[high, low, 0, 0, 0xff_ffff, 0xff_ffff, 4, 1, 1, 6, 0, 0, 0]);
-            s.write(1, 31, 1, 0x12_3456);
-            write(&mut x, &s, [0, 4, 2, 0, 3, 1, 0], (0, 0), &[0xa000_0000]);
-            assert_eq!(x.pixel_counts().bad_context, 0);
-            assert_eq!([at(&s, 0, 0), at(&s, 1, 0), at(&s, 2, 0)], [want, 0x12_3456, want]);
-        }
-    }
-
     /// A window drawn by OpenGL keeps its alpha above the colour bits. The window copy moves those words
-    /// whole, with the indexed frame round them, and refuses none.
+    /// whole, with the indexed frame round them.
     #[test]
     fn a_window_copy_moves_words_that_hold_alpha() {
         let (mut x, s) = rig(&WINDOW_FRONT);
@@ -1298,7 +1274,7 @@ mod tests {
         cmd(&mut x, &s, X_PIXEL_SETUP, &[1, 3, 3, 0, 3, 1, 0]);
         cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 4, 5]);
         assert_eq!([at(&s, 4, 5), at(&s, 5, 5), at(&s, 6, 5)], [0x5a00, 0xff12_3456, 0x8000_0001]);
-        assert_eq!((x.pixel_counts().copies, x.pixel_counts().bad_destination), (1, 0));
+        assert_eq!(x.pixel_counts().copies, 1);
     }
 
     /// A window copy moves the colour words of the buffer its context names, over an overlap too, and
@@ -1423,14 +1399,15 @@ mod tests {
         // A frame-buffer word read has no tag to answer from: zeros, counted.
         cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, 0, 1, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[0, 0]), Next::Return(vec![0; READ_LIMIT]));
-        // So is a rectangle off the screen, and a source too wide for the packing.
+        // So is a rectangle off the screen.
         cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 2, 1, 0]);
         assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[31, 0]), Next::Return(vec![0; READ_LIMIT]));
-        s.write(0, 31, 1, 0x100_0000);
+        // An OpenGL window's alpha is left out.
+        s.write(0, 31, 1, 0x8001_0203);
         cmd(&mut x, &s, X_PIXEL_SETUP, &[2, 2, 2, (-8i32) as u32, 1, 1, 0]);
-        assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[0, 0]), Next::Return(vec![0; READ_LIMIT]));
+        assert_eq!(cmd(&mut x, &s, X_PIXEL_READ, &[0, 0]), Next::Return(vec![0, 1, 2, 3]));
         let c = x.pixel_counts();
-        assert_eq!((c.reads, c.reads_refused, c.fb_word_reads), (6, 3, 1));
+        assert_eq!((c.reads, c.reads_refused, c.fb_word_reads), (6, 2, 1));
     }
 
     /// A read inside a bracket waits for the finish, which hands back its

@@ -49,7 +49,7 @@
 //!
 //! A line is cut into boxes before the request is planned: a run of pixels
 //! along a row or column is one box, and pixels outside the screen are not
-//! made. The pixel loops and the destination check are the fills' own.
+//! made. The pixel loops are the fills' own.
 
 use crate::defs::*;
 use super::fill::Box4;
