@@ -382,27 +382,34 @@ impl HotSpot {
     }
 }
 
-/// Where the pointer is by the counts sent to the guest.
+/// Where the pointer is by the counts sent to the guest, or will be once the
+/// guest has got round to them: one that is busy drawing moves its pointer
+/// hundreds of milliseconds later.
 ///
-/// A step booked while the pointer is moving holds some of the motion too, so
-/// a hot spot read from it can be tens of pixels off. Under the arrow the
-/// registers are the pointer itself; from there the counts lead to it under
-/// any other picture, as long as the guest moves one pixel per count
-/// (`xset m 1/1 0`). That is checked at every stop from arrow to arrow.
+/// This holds as long as the guest moves one pixel per count (`xset m 1/1 0`),
+/// which is checked at every stop under the arrow: there the registers are the
+/// pointer itself. Then a target needs no reading at all, and neither does the
+/// hot spot of a picture that came up in mid-motion.
 #[derive(Default)]
 struct Reckon {
     at: Option<(i32, i32)>,
-    /// Counts sent since the last stop under the arrow.
+    /// Counts sent since the last stop.
     sent: i32,
     exact: bool,
+    /// The last time counts were sent.
     last: Option<Instant>,
+    /// The glyph's corner, and the last time it was read to move.
+    corner: (i32, i32),
+    moved: Option<Instant>,
 }
 
 impl Reckon {
     /// The guest has drawn everything it was sent.
     const REST: Duration = Duration::from_millis(150);
+    /// Counts that have not arrived by now never will.
+    const LOST: Duration = Duration::from_millis(2000);
 
-    fn moved(&mut self, dx: i32, dy: i32, w: i32, h: i32) {
+    fn sent(&mut self, dx: i32, dy: i32, w: i32, h: i32) {
         if (dx, dy) == (0, 0) {
             return;
         }
@@ -414,101 +421,54 @@ impl Reckon {
         self.last = Some(Instant::now());
     }
 
-    fn resting(&self) -> bool {
-        self.last.is_none_or(|t| t.elapsed() >= Self::REST)
+    /// The pointer to steer by, when the counts can be trusted.
+    fn pointer(&self) -> Option<(i32, i32)> {
+        self.at.filter(|_| self.exact)
     }
 
-    /// The pointer rests with the glyph's corner at `corner`. True when that
-    /// changed the hot spot.
-    fn rest(&mut self, hot: &mut HotSpot, corner: (i32, i32)) -> bool {
-        if hot.picture == hot.arrow {
-            if let Some(at) = self.at {
-                if self.sent >= 8 {
-                    self.exact = (at.0 - corner.0).abs() <= 1 && (at.1 - corner.1).abs() <= 1;
-                }
-            }
-            (self.at, self.sent) = (Some(corner), 0);
+    /// The glyph's corner is read at `corner`; true when that changed a hot spot.
+    fn read(&mut self, hot: &mut HotSpot, corner: (i32, i32)) -> bool {
+        if corner != self.corner {
+            (self.corner, self.moved) = (corner, Some(Instant::now()));
+        }
+        let still = |t: Option<Instant>| t.map_or(Self::LOST, |t| t.elapsed());
+        self.rest(hot, corner, still(self.last).min(still(self.moved)))
+    }
+
+    /// Nothing was sent and nothing has moved for `quiet`.
+    fn rest(&mut self, hot: &mut HotSpot, corner: (i32, i32), quiet: Duration) -> bool {
+        if quiet < Self::REST {
             return false;
         }
-        let Some(at) = self.at.filter(|_| self.exact) else {
+        let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+        let arrow = hot.picture == hot.arrow;
+        let spot = if arrow { Some(hot.rest) } else { hot.known.get(&hot.picture).copied() };
+        if let Some(spot) = spot {
+            let here = (corner.0 + spot.0, corner.1 + spot.1);
+            let agree = self.at.map(|at| near(at, here));
+            if agree == Some(false) && self.exact && quiet < Self::LOST {
+                return false; // still to come
+            }
+            // Only the arrow's hot spot is known for certain.
+            if arrow && self.sent >= 8 {
+                self.exact = agree == Some(true);
+            }
+            if arrow || self.exact {
+                (self.at, self.sent) = (Some(here), 0);
+            }
+            return false;
+        }
+        let Some(at) = self.pointer().filter(|_| quiet >= Self::LOST) else {
             return false;
         };
         let spot = (at.0 - corner.0, at.1 - corner.1);
-        if !(0..32).contains(&spot.0) || !(0..32).contains(&spot.1) || hot.known.contains_key(&hot.picture) {
+        if !(0..32).contains(&spot.0) || !(0..32).contains(&spot.1) {
             return false;
         }
         hot.known.insert(hot.picture, spot);
         let old = (hot.x, hot.y);
         (hot.x, hot.y) = spot;
         old != spot
-    }
-}
-
-/// Counts sent to the guest whose motion has not been read yet, as pixels.
-///
-/// A guest busy drawing can take half a second to move its pointer. A target
-/// steered by the reading alone would send the same way again meanwhile and
-/// throw the pointer past it.
-struct OnTheWay {
-    left: (f64, f64),
-    /// What was sent each way since all was read; what is left lies between.
-    low: (f64, f64),
-    high: (f64, f64),
-    /// Counts sent, and the reading they started from: what a gain is learned from.
-    counts: (i32, i32),
-    from: (i32, i32),
-    seen: (i32, i32),
-    /// The last time something was sent or read to move.
-    last: Option<Instant>,
-}
-
-impl OnTheWay {
-    /// Counts not seen to move anything by now were lost, or the gain is off.
-    const LOST: Duration = Duration::from_millis(1000);
-
-    fn new() -> Self {
-        let z = (0.0, 0.0);
-        Self { left: z, low: z, high: z, counts: (0, 0), from: (0, 0), seen: (0, 0), last: None }
-    }
-
-    fn none(&self) -> bool {
-        self.last.is_none()
-    }
-
-    fn sent(&mut self, counts: (i32, i32), px: (f64, f64), now: Instant) {
-        if counts == (0, 0) {
-            return;
-        }
-        if self.none() {
-            self.from = self.seen;
-        }
-        self.counts = (self.counts.0.saturating_add(counts.0), self.counts.1.saturating_add(counts.1));
-        self.left = (self.left.0 + px.0, self.left.1 + px.1);
-        self.low = (self.low.0 + px.0.min(0.0), self.low.1 + px.1.min(0.0));
-        self.high = (self.high.0 + px.0.max(0.0), self.high.1 + px.1.max(0.0));
-        self.last = Some(now);
-    }
-
-    /// The pointer is read at `at`. Counts and the pixels they made, once all has arrived.
-    fn read(&mut self, at: (i32, i32), settle: Duration, lost: Duration, now: Instant) -> Option<((i32, i32), (i32, i32))> {
-        let (dx, dy) = (at.0 - self.seen.0, at.1 - self.seen.1);
-        self.seen = at;
-        let last = self.last?;
-        if (dx, dy) != (0, 0) {
-            self.left.0 = (self.left.0 - f64::from(dx)).clamp(self.low.0, self.high.0);
-            self.left.1 = (self.left.1 - f64::from(dy)).clamp(self.low.1, self.high.1);
-            self.last = Some(now);
-            return None;
-        }
-        let quiet = now.saturating_duration_since(last);
-        let arrived = self.left.0.abs() <= 1.0 && self.left.1.abs() <= 1.0;
-        if quiet < if arrived { settle } else { lost } {
-            return None;
-        }
-        let made = (self.counts, (at.0 - self.from.0, at.1 - self.from.1));
-        *self = Self { seen: at, ..Self::new() };
-        // A guest that did not move at all was not listening: no gain in that.
-        (made.1 != (0, 0)).then_some(made)
     }
 }
 
@@ -535,6 +495,9 @@ struct Flight {
     ty: i32,
     seq: String,
     rounds: u32,
+    /// counts issued in the previous round, per axis, for gain learning
+    last_issue: (i32, i32),
+    last_read: (i32, i32),
     started: Instant,
 }
 
@@ -550,10 +513,6 @@ struct Gain {
 impl Gain {
     fn new() -> Self {
         Self { x: 1.0, y: 1.0 }
-    }
-    /// A pixel for every count, near enough.
-    fn is_one(self) -> bool {
-        (self.x - 1.0).abs() < 0.3 && (self.y - 1.0).abs() < 0.3
     }
     fn learn(&mut self, issued: (i32, i32), moved: (i32, i32)) {
         for (iss, mov, g) in [
@@ -922,7 +881,6 @@ struct Engine {
     last_cur: (i32, i32),
     hot: HotSpot,
     reckon: Reckon,
-    way: OnTheWay,
     /// The lamps of the disk and of the CD drive: when each goes out.
     lamps: [Option<Instant>; 2],
 }
@@ -953,7 +911,6 @@ fn engine_loop(shared: Arc<Shared>) {
         last_cur: (0, 0),
         hot: HotSpot { rest: cfg.arrow, ..HotSpot::default() },
         reckon: Reckon::default(),
-        way: OnTheWay::new(),
         lamps: [None; 2],
     };
     let tick = cfg.move_window.min(Duration::from_millis(5));
@@ -1007,7 +964,7 @@ impl Engine {
             if self.hot.follow(&t) {
                 self.shared.trace(&format!("HOT {},{} swap={}", self.hot.x, self.hot.y, self.hot.seq));
             }
-            if self.way.none() && self.reckon.resting() && self.reckon.rest(&mut self.hot, (t.x, t.y)) {
+            if self.reckon.read(&mut self.hot, (t.x, t.y)) {
                 self.shared.trace(&format!("HOT {},{} measured", self.hot.x, self.hot.y));
             }
             return Some((t.x + self.hot.x, t.y + self.hot.y));
@@ -1059,20 +1016,17 @@ impl Engine {
             self.last_cur = at;
             self.shared.trace(&format!("PTR {},{}", at.0, at.1));
         }
-        // An accelerated guest's pixels cannot be told from its counts: there, only the reading.
-        let settle = self.shared.cfg.settle;
-        let lost = if self.gain.is_one() { OnTheWay::LOST } else { settle };
-        if let Some((counts, made)) = self.way.read(at, settle, lost, Instant::now()) {
-            self.gain.learn(counts, made);
-        }
     }
 
     fn start_flight(&mut self, t: Target) {
+        let last_read = self.reading().unwrap_or((0, 0));
         self.flight = Some(Flight {
             tx: t.tx,
             ty: t.ty,
             seq: t.seq,
             rounds: 0,
+            last_issue: (0, 0),
+            last_read,
             started: Instant::now(),
         });
     }
@@ -1097,7 +1051,6 @@ impl Engine {
         self.gain = Gain::new();
         self.last_cur = (0, 0);
         self.reckon = Reckon::default();
-        self.way = OnTheWay::new();
         // Buttons: the restored guest has none held. Tell the PS/2 device so
         // its own button byte matches, then clear ours.
         if self.buttons != 0 {
@@ -1106,21 +1059,8 @@ impl Engine {
         }
     }
 
-    /// A picture whose hot spot is only a guess, and will be measured once the
-    /// pointer has rested.
-    fn hot_spot_open(&self) -> bool {
-        self.shared.rex3.is_none()
-            && self.reckon.exact
-            && !(self.way.none() && self.reckon.resting())
-            && self.hot.picture != self.hot.arrow
-            && !self.hot.known.contains_key(&self.hot.picture)
-    }
-
     fn push_mouse(&mut self, dx: i32, dy: i32) {
-        self.reckon.moved(dx, dy, self.shared.surf_w, self.shared.surf_h);
-        let slow = self.shared.cfg.accel_threshold;
-        let px = |d: i32, g: f64| f64::from(d) * if d.abs() <= slow { 1.0 } else { g };
-        self.way.sent((dx, dy), (px(dx, self.gain.x), px(dy, self.gain.y)), Instant::now());
+        self.reckon.sent(dx, dy, self.shared.surf_w, self.shared.surf_h);
         self.shared.ps2.push_mouse_input(self.buttons, dx, dy, 0);
     }
 
@@ -1490,8 +1430,25 @@ impl Engine {
         self.click_at = Instant::now() + Duration::from_millis(u64::from(frames) * 16);
     }
 
-    /// A flight that takes longer has failed; clicks wait for it.
-    const PATIENCE: Duration = Duration::from_secs(5);
+    /// One step to a target by the counts alone. The flight ends when the last
+    /// is sent: a button goes to the guest behind them, on the same wire.
+    fn step_reckoned(&mut self, mut f: Flight, at: (i32, i32)) {
+        let cfg = self.shared.cfg;
+        let step = |d: i32| d.clamp(-cfg.move_step, cfg.move_step);
+        let (dx, dy) = (step(f.tx - at.0), step(f.ty - at.1));
+        if (dx, dy) != (0, 0) {
+            self.push_mouse(dx, dy);
+            self.shared.trace(&format!("STEP {},{} want {},{} sent {dx},{dy}", at.0, at.1, f.tx, f.ty));
+            f.rounds += 1;
+            self.next_round = Instant::now() + cfg.move_window;
+            self.flight = Some(f);
+            return;
+        }
+        self.shared.counters.movea_converged.fetch_add(1, Ordering::Relaxed);
+        let ms = f.started.elapsed().as_millis();
+        self.shared.emit_ev(&format!("MOVEA seq={} x={} y={} rounds={} ms={ms}", f.seq, at.0, at.1, f.rounds));
+        self.shared.trace(&format!("MOVEA seq={} sent to {},{} rounds={} ms={ms}", f.seq, at.0, at.1, f.rounds));
+    }
 
     /// One convergence round of the in-flight MOVEA.
     fn step_flight(&mut self) {
@@ -1516,22 +1473,23 @@ impl Engine {
             return;
         };
         self.last_cur = (cx, cy);
-
-        // What is still on its way counts as moved.
-        let ex = f.tx - cx - self.way.left.0.round() as i32;
-        let ey = f.ty - cy - self.way.left.1.round() as i32;
-        let near = |e: i32| e.abs() <= cfg.deadband;
-        if near(ex) && near(ey) && !(near(f.tx - cx) && near(f.ty - cy)) && f.started.elapsed() < Self::PATIENCE {
-            self.flight = Some(f);
+        if let Some(at) = self.reckon.pointer() {
+            self.step_reckoned(f, at);
             return;
         }
-        if near(ex) && near(ey) && near(f.tx - cx) && near(f.ty - cy) {
-            if self.hot_spot_open() {
-                // Let it rest, measure, and correct what is left.
-                self.next_round = Instant::now() + Reckon::REST;
-                self.flight = Some(f);
-                return;
-            }
+
+        // Learn from what the previous round's counts actually did. A round
+        // that issued counts and observed nothing decays the gain estimate
+        // rather than zeroing it, so a transient stall cannot make the engine
+        // slam the pointer on the next round.
+        if f.rounds > 0 {
+            self.gain
+                .learn(f.last_issue, (cx - f.last_read.0, cy - f.last_read.1));
+        }
+
+        let ex = f.tx - cx;
+        let ey = f.ty - cy;
+        if ex.abs() <= cfg.deadband && ey.abs() <= cfg.deadband {
             self.shared
                 .counters
                 .movea_converged
@@ -1554,7 +1512,7 @@ impl Engine {
             ));
             return; // flight cleared: deferred button edges are now free
         }
-        if f.rounds >= cfg.movea_rounds || f.started.elapsed() >= Self::PATIENCE {
+        if f.rounds >= cfg.movea_rounds {
             self.shared
                 .counters
                 .movea_giveup
@@ -1592,8 +1550,9 @@ impl Engine {
         let sx = issue(ex, self.gain.x);
         let sy = issue(ey, self.gain.y);
         self.push_mouse(sx, sy);
-        self.shared.trace(&format!("ROUND {} at {cx},{cy} want {},{} sent {sx},{sy}", f.rounds, f.tx, f.ty));
 
+        f.last_issue = (sx, sy);
+        f.last_read = (cx, cy);
         f.rounds += 1;
         self.next_round = Instant::now() + cfg.settle;
         self.flight = Some(f);
@@ -1773,17 +1732,17 @@ mod tests {
         s.picture = 7;
         let (mut h, mut r) = (HotSpot::default(), Reckon::default());
         h.follow(&s);
-        r.rest(&mut h, (100, 100));
+        r.rest(&mut h, (100, 100), Reckon::LOST);
         // Arrow to arrow, one pixel a count: the counts can be trusted.
-        r.moved(50, 40, 1280, 1024);
-        r.rest(&mut h, (150, 140));
+        r.sent(50, 40, 1280, 1024);
+        r.rest(&mut h, (150, 140), Reckon::LOST);
         assert!(r.exact);
         // On to a text cursor, hot spot 4,8, booked with 24 pixels of motion.
-        r.moved(100, 0, 1280, 1024);
+        r.sent(100, 0, 1280, 1024);
         (s.seq, s.dx, s.dy, s.picture) = (1, -28, -8, 8);
         h.follow(&s);
         assert_eq!((h.x, h.y), (28, 8));
-        assert!(r.rest(&mut h, (246, 132)));
+        assert!(r.rest(&mut h, (246, 132), Reckon::LOST));
         assert_eq!((h.x, h.y), (4, 8));
         // Known from now on, however the next change is booked.
         (s.seq, s.picture) = (2, 7);
@@ -1799,42 +1758,36 @@ mod tests {
         s.picture = 7;
         let (mut h, mut r) = (HotSpot::default(), Reckon::default());
         h.follow(&s);
-        r.rest(&mut h, (100, 100));
-        r.moved(50, 0, 1280, 1024);
-        r.rest(&mut h, (195, 100));
+        r.rest(&mut h, (100, 100), Reckon::LOST);
+        r.sent(50, 0, 1280, 1024);
+        r.rest(&mut h, (195, 100), Reckon::LOST);
         assert!(!r.exact);
         h.picture = 8;
-        assert!(!r.rest(&mut h, (190, 95)));
+        assert!(!r.rest(&mut h, (190, 95), Reckon::LOST));
         assert!(h.known.is_empty());
     }
 
     #[test]
-    fn counts_on_the_way_are_not_sent_again() {
-        let (t0, ms) = (Instant::now(), Duration::from_millis);
-        let settle = ms(40);
-        let mut w = OnTheWay::new();
-        w.read((100, 100), settle, OnTheWay::LOST, t0);
-        w.sent((50, 0), (50.0, 0.0), t0);
-        w.sent((-20, 0), (-20.0, 0.0), t0 + ms(10));
-        // A busy guest: nothing has moved yet, and all of it is still to come.
-        assert_eq!(w.read((100, 100), settle, OnTheWay::LOST, t0 + ms(400)), None);
-        assert_eq!(w.left, (30.0, 0.0));
-        // It takes the first step, and then the way back.
-        w.read((150, 100), settle, OnTheWay::LOST, t0 + ms(410));
-        assert_eq!(w.left, (-20.0, 0.0));
-        w.read((130, 100), settle, OnTheWay::LOST, t0 + ms(420));
-        assert_eq!(w.left, (0.0, 0.0));
-        assert_eq!(w.read((130, 100), settle, OnTheWay::LOST, t0 + ms(470)), Some(((30, 0), (30, 0))));
-        assert!(w.none());
-        // An accelerated guest goes further than it was sent: nothing is left.
-        w.sent((50, 0), (50.0, 0.0), t0 + ms(500));
-        w.read((220, 100), settle, OnTheWay::LOST, t0 + ms(520));
-        assert_eq!(w.left, (0.0, 0.0));
-        assert_eq!(w.read((220, 100), settle, OnTheWay::LOST, t0 + ms(570)), Some(((50, 0), (90, 0))));
-        // Counts that never arrive are given up.
-        w.sent((50, 0), (50.0, 0.0), t0 + ms(600));
-        assert_eq!(w.read((220, 100), settle, OnTheWay::LOST, t0 + ms(1700)), None);
-        assert!(w.none());
+    fn counts_on_their_way_are_part_of_the_pointer() {
+        let mut s = CursorTrack::default();
+        s.picture = 7;
+        let (mut h, mut r) = (HotSpot::default(), Reckon::default());
+        h.follow(&s);
+        r.rest(&mut h, (100, 100), Reckon::REST);
+        r.sent(50, 0, 1280, 1024);
+        assert_eq!(r.pointer(), None);
+        r.rest(&mut h, (150, 100), Reckon::REST);
+        assert_eq!(r.pointer(), Some((150, 100)));
+        // A busy guest has drawn none of it yet, and the counts still hold.
+        r.sent(90, 20, 1280, 1024);
+        r.rest(&mut h, (150, 100), Reckon::LOST / 2);
+        assert_eq!(r.pointer(), Some((240, 120)));
+        r.rest(&mut h, (240, 120), Reckon::REST);
+        assert_eq!(r.pointer(), Some((240, 120)));
+        // Counts that never arrive: back to the reading.
+        r.sent(90, 0, 1280, 1024);
+        r.rest(&mut h, (240, 120), Reckon::LOST);
+        assert_eq!((r.pointer(), r.at), (None, Some((240, 120))));
     }
 
     #[test]
