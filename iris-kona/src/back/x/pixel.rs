@@ -1311,6 +1311,20 @@ mod tests {
         }
     }
 
+    /// A window drawn by OpenGL keeps its alpha above the colour bits. The window copy moves those words
+    /// whole, with the indexed frame round them, and refuses none.
+    #[test]
+    fn a_window_copy_moves_words_that_hold_alpha() {
+        let (mut x, s) = rig(&WINDOW_FRONT);
+        for (px, word) in [(0, 0x5a00), (1, 0xff12_3456), (2, 0x8000_0001)] {
+            s.write(px, 31, 1, word);
+        }
+        cmd(&mut x, &s, X_PIXEL_SETUP, &[1, 3, 3, 0, 3, 1, 0]);
+        cmd(&mut x, &s, X_PIXEL_COPY, &[0, 0, 4, 5]);
+        assert_eq!([at(&s, 4, 5), at(&s, 5, 5), at(&s, 6, 5)], [0x5a00, 0xff12_3456, 0x8000_0001]);
+        assert_eq!((x.pixel_counts().copies, x.pixel_counts().bad_destination), (1, 0));
+    }
+
     /// A window copy moves the colour words of the buffer its context names, over an overlap too, and
     /// is not refused: dragging a window is a copy of each buffer from where it was to where it goes.
     /// A window with no second buffer has nothing to copy for the back, and none is made.
