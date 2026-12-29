@@ -1,7 +1,8 @@
 // Platform specific implementations
 
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Mutex, Once, OnceLock};
 
 static HOST_CLOCK: OnceLock<(quanta::Clock, u64)> = OnceLock::new();
 
@@ -21,6 +22,77 @@ pub fn get_host_ticks() -> u64 {
     });
     let t = c.delta_as_nanos(*t0, c.raw());
     LAST.with(|l| {
+        let t = t.max(l.get());
+        l.set(t);
+        t
+    })
+}
+
+/// How often the beat thread notes that the process runs.
+const BEAT_NS: u64 = 250_000_000;
+/// Silence of the beat that means the whole process was stopped, and not that the host is busy.
+/// A shorter stop stays in the clock; a guest soon catches up with that.
+const STOPPED_NS: u64 = 3_000_000_000;
+
+/// Host time less the time this process was stopped (SIGSTOP), so that a machine sees no gap.
+struct Awake {
+    /// The last beat.
+    beat: AtomicU64,
+    /// Nanoseconds stopped so far. Written before `beat`, under `lock`.
+    stopped: AtomicU64,
+    lock: Mutex<()>,
+}
+
+impl Awake {
+    const fn new() -> Self {
+        Awake { beat: AtomicU64::new(0), stopped: AtomicU64::new(0), lock: Mutex::new(()) }
+    }
+
+    /// The reading for host time `t`. Up to two beats of a stop stay in it: the last beat
+    /// is older than the last reading, and the clock must not step back.
+    #[inline]
+    fn at(&self, t: u64) -> u64 {
+        if t.saturating_sub(self.beat.load(Acquire)) > STOPPED_NS {
+            self.resumed(t);
+        }
+        t.saturating_sub(self.stopped.load(Relaxed))
+    }
+
+    #[cold]
+    fn resumed(&self, t: u64) {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let gap = t.saturating_sub(self.beat.load(Relaxed));
+        if gap > STOPPED_NS {
+            self.stopped.fetch_add(gap - 2 * BEAT_NS, Relaxed);
+            self.beat.store(t, Release);
+            eprintln!("iris: the process was stopped for {} s; the machine's clock leaves that out", gap / 1_000_000_000);
+        }
+    }
+
+    fn beat(&self, t: u64) {
+        self.at(t);
+        self.beat.fetch_max(t, Release);
+    }
+}
+
+/// `get_host_ticks` without the time the process was stopped. A guest that finds hours gone
+/// works through every clock tick it missed, one by one, and answers nothing meanwhile.
+#[inline]
+pub fn get_awake_ticks() -> u64 {
+    static AWAKE: Awake = Awake::new();
+    static BEAT: Once = Once::new();
+    thread_local! {
+        static LAST_AWAKE: Cell<u64> = const { Cell::new(0) };
+    }
+    BEAT.call_once(|| {
+        AWAKE.beat.store(get_host_ticks(), Release);
+        let _ = std::thread::Builder::new().name("awake-clock".into()).spawn(|| loop {
+            AWAKE.beat(get_host_ticks());
+            std::thread::sleep(std::time::Duration::from_nanos(BEAT_NS));
+        });
+    });
+    let t = AWAKE.at(get_host_ticks());
+    LAST_AWAKE.with(|l| {
         let t = t.max(l.get());
         l.set(t);
         t
@@ -179,5 +251,20 @@ mod tests {
             assert!(h.join().unwrap().windows(2).all(|w| w[0] <= w[1]));
         }
         assert!(super::get_host_ticks() >= last);
+    }
+
+    #[test]
+    fn a_stop_of_the_process_is_left_out_of_the_awake_clock() {
+        use super::{Awake, BEAT_NS, STOPPED_NS};
+        const HOURS: u64 = 12_487 * 1_000_000_000;
+        let c = Awake::new();
+        c.beat(BEAT_NS);
+        assert_eq!(c.at(BEAT_NS + STOPPED_NS), BEAT_NS + STOPPED_NS, "a late beat is no stop");
+        let before = c.at(2 * BEAT_NS - 1);
+        let after = c.at(2 * BEAT_NS + HOURS);
+        assert!(after >= before && after - before <= 2 * BEAT_NS, "{before} -> {after}");
+        assert_eq!(c.at(2 * BEAT_NS + HOURS + 5), after + 5, "and it runs on from there");
+        c.beat(3 * BEAT_NS + HOURS);
+        assert_eq!(c.at(3 * BEAT_NS + HOURS), after + BEAT_NS, "one stop is left out once");
     }
 }

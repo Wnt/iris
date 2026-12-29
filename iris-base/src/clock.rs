@@ -1,4 +1,4 @@
-//! The machine clock: one time base for a machine's guest-visible clocks. It holds still while the machine is stopped.
+//! The machine clock: one time base for a machine's guest-visible clocks. It holds still while the machine, or the whole process, is stopped.
 
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}}, Arc};
 
@@ -41,7 +41,7 @@ impl Clock {
         if let Some(c) = &self.0.cycles {
             return c.get().map_or(0, |c| c.get()).wrapping_mul(crate::traits::NS_PER_GUEST_CYCLE);
         }
-        crate::platform::get_host_ticks()
+        crate::platform::get_awake_ticks()
     }
 
     /// A clock that counts the CPU's instructions once `set_cpu_cycles` gives it the counter.
