@@ -948,6 +948,23 @@ fn a_forced_bracket_suspends_a_user_command_and_resumes_it() {
     assert!(jobs[0].starts_with("Kernel 0x129 [1, 2, 3, 4, 5, 6, 7, 8, 9, a, b, c, d]"), "{jobs:?}");
 }
 
+/// New: a context set up again in the same save area starts without the command its predecessor left part way.
+#[test]
+fn a_context_set_up_again_drops_the_open_command() {
+    let f = Fixture::hooked();
+    let set_up = || f.cmd(&[0x1fd, 0x1000_0500, 0, 0x10000]);
+    set_up();
+    f.cmd(&[0x129, 1, 2, 3, 4, 5]);
+    f.kick(0x30000);
+    f.cmd(&[0x1fc, 1]);
+    f.kick(0x30000);
+    set_up();
+    f.kick(0);
+    f.take_jobs();
+    f.cmd(&[0x129, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]);
+    assert_eq!(f.take_jobs(), ["Kernel 0x129 [15, 16, 17, 18, 19, 1a, 1b, 1c, 1d, 1e, 1f, 20, 21] packed=0x0 handled=false"]);
+}
+
 /// New: a user command the kernel switches away from part way resumes when its context comes back, after the
 /// other context has sent commands of its own.
 #[test]

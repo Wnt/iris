@@ -1273,6 +1273,10 @@ impl Core {
         };
         if fresh {
             self.saved[slot] = None;
+            if self.suspended_owner == Some(slot) {
+                self.suspended_owner = None;
+                self.input = Input::new(self.tables);
+            }
             self.contexts[slot] = Context { save_page: page, save_offset: offset, return_page: None };
             if first && slot == self.context_count {
                 self.context_count += 1;
