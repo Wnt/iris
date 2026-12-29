@@ -23,6 +23,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   guest moves one pixel per count (`xset m 1/1 0`); it could be up to 30 pixels off over a text cursor.
 - Onyx2: 3D drawing is faster, and a slow host spends far less of its time putting the picture together while a program
   draws.
+- The control socket's `MOVEA` no longer throws the pointer past its target while the guest is busy drawing.
 - An Octane whose process was stopped for hours (SIGSTOP) and continued answers the mouse at once; it could take a minute.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
   cores an unset `[graphics] threads` runs one fewer draw thread: both leave a small 2-core machine's cores for the guest.
