@@ -209,6 +209,16 @@ pub struct Gr2 {
     /// kernel sees FIN2 as soon as the HQ2 gets there. See
     /// clanker/gr2/fin2-wait-must-stall.md.
     fin2_wait: AtomicU32,
+    /// Times the kernel has acked FIN2 (writes to 0x6A04C). A queued 0x1E0 /
+    /// 0x1E6 carries the count of its push in the upper half of its FIFO
+    /// value: the kernel does not wait for these two, so an ack may come
+    /// while they are still queued, and their FIN2 must not answer the
+    /// command that follows it. See
+    /// clanker/gr2/fin2-of-an-unwaited-command-must-not-answer-the-next.md.
+    fin2_acks: AtomicU32,
+    /// 0x1E0 / 0x1E6 tokens queued and not yet executed; FIN2 reads as clear
+    /// until there are none.
+    fin2_unwaited: AtomicU32,
     /// Host time (fin2_clock ns) of the last progress seen by a stalled FIN2
     /// poll since the wait was armed (0 = no stalled poll yet). The stall
     /// gives up after FIN2_STALL_LIMIT without progress, so a pipeline that
@@ -451,6 +461,13 @@ impl Gr2 {
             && !self.re3_busy.load(Ordering::Acquire)
     }
 
+    /// The FIFO value of a CPU write: 0x1E0 / 0x1E6 also carry the count of
+    /// FIN2 acks so far (see fin2_acks).
+    fn fin2_tagged(&self, idx: u32, val: u32) -> u64 {
+        let acks = if is_unwaited_fin2_token(idx) { self.fin2_acks.load(Ordering::Acquire) } else { 0 };
+        (acks as u64) << 32 | val as u64
+    }
+
     /// A FIN2 poll may stall: true until the HQ2 and RE3 have made no
     /// progress for FIN2_STALL_LIMIT (Gr2::fin2_armed_ns).
     fn fin2_stall_ok(&self) -> bool {
@@ -621,7 +638,17 @@ impl Gr2 {
                 // every FIN2 it raised (sampling after would race).
                 let hq_working = off - HQREGS == hq2::HQ_VERSION
                     && (!self.hq_fifo.is_empty() || self.hq_busy.load(Ordering::Acquire));
-                let v = r.hq.read(off - HQREGS);
+                // Also before the read: the HQ2 withdraws a FIN2 that came
+                // too late before it counts the command as executed.
+                let unwaited = self.fin2_unwaited.load(Ordering::Acquire) != 0;
+                let mut v = r.hq.read(off - HQREGS);
+                if unwaited {
+                    match off - HQREGS {
+                        hq2::HQ_VERSION => v &= !2,
+                        hq2::HQ_FIN2 => v = 0,
+                        _ => {}
+                    }
+                }
                 if off - HQREGS == hq2::HQ_VERSION {
                     if self.fin2_wait.load(Ordering::Acquire) != 0 {
                         if v & 2 != 0 {
@@ -689,12 +716,16 @@ impl Gr2 {
             FIFO..FIFO_END => {
                 let idx = (off - FIFO) >> 2;
                 let fin = is_fin3_token(idx);
+                let unwaited = is_unwaited_fin2_token(idx) as u32;
+                let word = self.fin2_tagged(idx, val);
+                self.fin2_unwaited.fetch_add(unwaited, Ordering::AcqRel);
                 if fin {
                     // Counted before the push so the HQ can never see the
                     // token before the counter includes it.
                     self.fin3_pending.fetch_add(1, Ordering::AcqRel);
                 }
-                if !self.hq_fifo.try_push(idx, val as u64) {
+                if !self.hq_fifo.try_push(idx, word) {
+                    self.fin2_unwaited.fetch_sub(unwaited, Ordering::AcqRel);
                     if fin {
                         self.fin3_pending.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -737,6 +768,8 @@ impl Gr2 {
             }
             HQREGS..HQREGS_END => {
                 if off - HQREGS == hq2::HQ_FIN2 {
+                    // Counted before the flag is cleared: see hq_loop.
+                    self.fin2_acks.fetch_add(1, Ordering::AcqRel);
                     self.fin2_armed_ns.store(0, Ordering::Release);
                     self.fin2_wait.store(1, Ordering::Release);
                 }
@@ -1005,6 +1038,16 @@ impl Gr2 {
                 } else {
                     engine.push(index, val as u32, &mut sink, None);
                 }
+                if is_unwaited_fin2_token(index) {
+                    // The kernel acked again while this was queued: what it
+                    // waits for now is a later command's FIN2, which only
+                    // this thread raises, so clearing it here loses nothing.
+                    if self.fin2_acks.load(Ordering::Acquire) != (val >> 32) as u32 {
+                        self.regs().hq.fin[hq2::FIN2].store(0, Ordering::Release);
+                    }
+                    let _ = self.fin2_unwaited.try_update(Ordering::AcqRel, Ordering::Acquire,
+                        |n| Some(n.saturating_sub(1)));
+                }
                 if is_fin3_token(index) {
                     // Executed (FIN3 raised if it was a Finish): no longer
                     // pending. Saturating: tests and replays push directly.
@@ -1172,6 +1215,7 @@ impl Resettable for Gr2 {
         self.hq_fifo.reset();
         self.re3_fifo.reset();
         self.fin3_pending.store(0, Ordering::Release);
+        self.fin2_unwaited.store(0, Ordering::Release);
         self.fin2_wait.store(0, Ordering::Release);
         self.fin2_progress.store(0, Ordering::Release);
         self.fin2_armed_ns.store(0, Ordering::Release);
@@ -1250,7 +1294,10 @@ impl Gr2 {
             if fins != 0 {
                 self.fin3_pending.fetch_add(fins, Ordering::AcqRel);
             }
-            if !self.hq_fifo.try_push2(idx, hi as u64, idx + 1, lo as u64) {
+            let unwaited = is_unwaited_fin2_token(idx) as u32 + is_unwaited_fin2_token(idx + 1) as u32;
+            self.fin2_unwaited.fetch_add(unwaited, Ordering::AcqRel);
+            if !self.hq_fifo.try_push2(idx, self.fin2_tagged(idx, hi), idx + 1, self.fin2_tagged(idx + 1, lo)) {
+                self.fin2_unwaited.fetch_sub(unwaited, Ordering::AcqRel);
                 if fins != 0 {
                     self.fin3_pending.fetch_sub(fins, Ordering::AcqRel);
                 }
@@ -1316,6 +1363,7 @@ impl Device for Gr2 {
         // Both queues were drained before the sentinels were appended.
         self.hq_fifo.reset();
         self.fin3_pending.store(0, Ordering::Release);
+        self.fin2_unwaited.store(0, Ordering::Release);
         self.re3_fifo.reset();
     }
 
@@ -1417,4 +1465,10 @@ impl Gr2 {
 
 fn is_fin3_token(idx: u32) -> bool {
     idx == hq2::GL_FINISH || idx == hq2::IRISGL_405_FINISH || idx == hq2::HQ_GL_FIN3
+}
+
+/// The end of a context switch: raises FIN2 like the rest of it, but the
+/// kernel goes on without waiting for it.
+fn is_unwaited_fin2_token(idx: u32) -> bool {
+    idx == hq2::HQ_PCX_1E0 || idx == hq2::HQ_PCX_1E6
 }
