@@ -32,6 +32,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   the whole picture at every heartbeat just to refresh the status bar, headless runs no longer draw a status bar
   nobody sees, and screenshots copy only the rows they save.
 - Onyx2: windows on the 30-bit TrueColor visual, such as NEdit's, are no longer black.
+- Onyx2: letters of 43 points and up are drawn in TrueColor windows, such as OpenOffice's; they were blank.
 
 ### Video capture
 
