@@ -57,6 +57,50 @@ mod zz_corpus {
     /// `clanker/jitv2/block-fragmentation-blocks-cse.md`: that feature flips
     /// `opt_level` to `none` and injects a per-instruction trace callout, so
     /// the numbers describe code production never emits.
+    /// Compile each page of `IRIS_JIT_CORPUS_DIR` once, with all its entries
+    /// in one function as the compile pool does, and print the slow ones.
+    /// Finds the pages that hold a worker, and its memory, for long.
+    #[test]
+    fn zz_corpus_page_times() {
+        let Some(dir) = iris_env::JIT_CORPUS_DIR.get() else { return };
+        Codegen::set_opt_level_speed(iris_env::JIT_OPT.is("speed"));
+        let mut pages: Vec<(bool, std::path::PathBuf, pcp_dump::PcpDump)> = std::fs::read_dir(dir).unwrap()
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter_map(|p| { let d = pcp_dump::PcpDump::from_bytes(&std::fs::read(&p).ok()?).ok()?; Some((d.requested.iter().any(|&w| w != 0), p, d)) })
+            .collect();
+        pages.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let geom = crate::mips_cache_v2::JitDcGeometry {
+            atomic_gen: false, supported: true, line_shift: 5, num_lines_mask: (16 * 1024 / 32) - 1, data_mask: 16 * 1024 - 1,
+            has_l2: true, l2_line_shift: 7, l2_num_lines_mask: (1024 * 1024 / 128) - 1, ways: 2, num_lines_shift: 9,
+            tagless: false, window_shift: crate::ppmem::BITMAP_SHIFT,
+        };
+        let core: &'static mut crate::mips_core::MipsCore = Box::leak(Box::new(crate::mips_core::MipsCore::new()));
+        let consts = crate::jitv2::codegen::JitConsts { core: core::num::NonZeroUsize::new(core as *mut _ as usize), ..Default::default() };
+        let (mut an, mut cg) = (Analyzer::new(), Codegen::new());
+        let (mut n, mut emitted, mut since, mut slow) = (0u32, 0u64, 0u64, 0u32);
+        let all = std::time::Instant::now();
+        for (pending, path, d) in &pages {
+            let entries: Vec<u16> = (0..ENTRIES_PER_PAGE).filter(|&o| d.is_requested(o) || d.is_compiled(o)).map(|o| o as u16).collect();
+            if entries.is_empty() { continue; }
+            cg.jit_consts = consts;
+            cg.dc_geometry = geom;
+            let mut ins = *an.walk_multi_entry(&d.words, &entries, 0, crate::jitv2::comp::max_instrs_per_compile());
+            let instrs = crate::jitv2::analyzer::instrs_linear(&ins).count();
+            if an.covered().is_empty() { println!("PAGE {} nothing to compile", path.display()); continue; }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if *pending { println!("start {name} entries {} instrs {instrs}", entries.len()); }
+            let t = std::time::Instant::now();
+            let id = cg.compile_region_uncommitted(&mut ins, d.fr1, true, an.has_fpu(), std::ptr::null_mut());
+            let ms = t.elapsed().as_millis();
+            let size = cg.last_code_size() as u64;
+            n += 1; emitted += size; since += size;
+            if let Some(id) = id { cg.finalize_batch(&[id]); }
+            if ms > 200 || *pending { slow += (ms > 200) as u32; println!("PAGE {name} {ms} ms entries {} covered {} instrs {instrs} code {size}", entries.len(), an.covered().len()); }
+            if since > 256 << 20 { unsafe { cg.reset() }; since = 0; }
+        }
+        println!("PAGES {n} slow {slow} code {emitted} bytes in {} ms", all.elapsed().as_millis());
+    }
+
     #[test]
     fn zz_corpus_sizes() {
         let Some(dir) = iris_env::JIT_CORPUS_DIR.get() else { return };

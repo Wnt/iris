@@ -20,6 +20,11 @@ hashes are given where a change is easiest to understand by reading the commit.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
   cores an unset `[graphics] threads` runs one fewer draw thread: both leave a small 2-core machine's cores for the guest.
 
+### CPU and JIT
+
+- jitv2: memory filled with a repeated byte is no longer compiled as code. It could stop compilation for a minute and
+  take several GB, most often after snapshot restores.
+
 ### Video capture
 
 - Android: the IndyCam can show the device's camera (Video In source **camera**: 0 is the front camera, 1 the back),
