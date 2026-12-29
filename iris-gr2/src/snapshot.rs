@@ -352,6 +352,7 @@ impl Gr2 {
         self.hq_fifo.reset();
         self.re3_fifo.reset();
         self.fin3_pending.store(0, Ordering::Release);
+        self.fin2_unwaited.store(0, Ordering::Release);
         self.fin2_wait.store(state.fin2_wait, Ordering::Release);
         self.fin2_armed_ns.store(0, Ordering::Release);
         self.fin2_progress.store(0, Ordering::Release);

@@ -316,6 +316,7 @@ GR2 (XZ/Extreme): HQ2 HLE, GL state, FIN handshakes, the RE3 span JIT. Hardware 
 | [cx-save-must-wait-for-hq.md](gr2/cx-save-must-wait-for-hq.md) | rule | Context save: GEDMA reads must wait for the queued 0x1E1 |
 | [8-bit-blits-cost-the-sync-not-the-path.md](gr2/8-bit-blits-cost-the-sync-not-the-path.md) | measure | XZ 8-bit frames: XShm and glDrawPixels are the same GEDMA; per-frame sync is the cost; never use glPixelZoom |
 | [fin2-wait-must-stall.md](gr2/fin2-wait-must-stall.md) | rule | FIN2 polls must not outrun the HQ2 (pixel DMA timeout) |
+| [fin2-of-an-unwaited-command-must-not-answer-the-next.md](gr2/fin2-of-an-unwaited-command-must-not-answer-the-next.md) | rule | 0x1E0 / 0x1E6 raise a FIN2 the kernel never waits for; late, it answered the next GE_HQMSAV and a context was saved into another's buffer (IRIX 4.0.5 fractal) |
 | [fin3-must-track-pending-finish.md](gr2/fin3-must-track-pending-finish.md) | rule | GR2 FIN3 must not be satisfied by an older Finish |
 | [gedma-read-port.md](gr2/gedma-read-port.md) | rule | HQ2_GEDMA reads: a ring the HQ2 fills, busy while the HQ2 has work |
 | [gl-clipping.md](gr2/gl-clipping.md) | rule | GR2 GL HLE must clip to the view volume and user planes |
