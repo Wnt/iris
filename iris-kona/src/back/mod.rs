@@ -458,7 +458,7 @@ impl KonaBackend {
         )?;
         writeln!(w, "X stipple         {}", if x.stipple.is_loaded() { "loaded" } else { "none loaded" })?;
         let f = &x.fills;
-        writeln!(w, "X fills           {} drawn, refused: {} context, {} target, {} destination", f.drawn, f.bad_context, f.other_target, f.bad_destination)?;
+        writeln!(w, "X fills           {} drawn, refused: {} context, {} target", f.drawn, f.bad_context, f.other_target)?;
         let p = x.pixel_counts();
         writeln!(
             w,

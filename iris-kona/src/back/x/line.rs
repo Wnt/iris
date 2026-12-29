@@ -370,20 +370,6 @@ mod tests {
         x.draw_command(&d, X_SEGMENT, &[pack(-30000, -30000), pack(30000, 30000)]);
     }
 
-    /// A line whose destination is outside the target draws nothing, as
-    /// every other fill is checked before it is drawn.
-    #[test]
-    fn a_line_over_a_wide_destination_is_refused_whole() {
-        let (mut x, s) = rig();
-        let mut masked = GC;
-        masked[4] = 0xf0053f;
-        x.command(0x129, &masked);
-        s.write(4, 31 - 3, 1, 0x12_3456);
-        let d = Surface::new(&s, 1);
-        x.draw_command(&d, X_SEGMENT, &[pack(0, 3), pack(8, 3)]);
-        assert_eq!((x.fills.bad_destination, s.read(0, 31 - 3, 1)), (1, 0));
-    }
-
     /// A segment token ends a waiting data run, which no segment uses.
     #[test]
     fn a_segment_token_drops_a_waiting_run() {

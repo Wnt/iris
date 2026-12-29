@@ -147,7 +147,7 @@ pub struct PixelCounts {
     pub reads: u64,
     pub finishes: u64,
     /// Writes and copies refused: the context or setup was not understood,
-    /// the target has no store, a destination word was out of range, or the
+    /// the target has no store, a copied word was out of range, or the
     /// window-copy pair.
     pub bad_context: u64,
     pub other_target: u64,
@@ -569,24 +569,13 @@ fn copy_rows(plan: &Plan<'_>, s: &Setup, [sx, sy, dx, dy]: [i64; 4], spans: &mut
         return Verdict::Done;
     }
     let mask = plan.gc.width_mask;
-    // Every source word, and every destination word a write reads, must be in range.
+    // Every source word must be in range.
     for j in j0..j1 {
         let sbase = (top - (sy + j)) as usize * pitch;
         for i in i0..i1 {
             // SAFETY: the rectangle is inside the managed area; i0..i1 and j0..j1 clip it.
             if unsafe { array.load(sbase + (sx + i) as usize) } > mask {
                 return Verdict::Destination;
-            }
-        }
-    }
-    if plan.needs {
-        for j in j0..j1 {
-            let dbase = (top - (dy + j)) as usize * pitch;
-            for i in i0..i1 {
-                // SAFETY: as above.
-                if unsafe { array.load(dbase + (dx + i) as usize) } > mask {
-                    return Verdict::Destination;
-                }
             }
         }
     }
@@ -716,21 +705,8 @@ impl XState {
         let mut pad = std::mem::take(&mut self.pixel.row);
         let verdict = match Plan::with_gc(self, surface, gc, stipple) {
             Ok(Some(plan)) => {
-                let within = !plan.needs || {
-                    let mut ok = true;
-                    let mask = plan.gc.width_mask;
-                    walk_kind(&plan, kind, &conv, &geo, words, &mut spans, &mut pad, |i, _| {
-                        // SAFETY: the walk clips to the bounds, which are inside the managed area.
-                        ok &= unsafe { plan.array.load(i) } <= mask;
-                    });
-                    ok
-                };
-                if within {
-                    draw_by_op(&plan, kind, &conv, &geo, words, &mut spans, &mut pad);
-                    Verdict::Done
-                } else {
-                    Verdict::Destination
-                }
+                draw_by_op(&plan, kind, &conv, &geo, words, &mut spans, &mut pad);
+                Verdict::Done
             }
             Ok(None) => Verdict::Done,
             Err(Refused::Target) => Verdict::Target,
@@ -1141,10 +1117,10 @@ mod tests {
     }
 
     /// A write under a partial mask or a logic operation combines with the
-    /// pixel it covers; a destination word too wide for the target refuses the
-    /// whole write.
+    /// pixel it covers; a destination word wider than the target keeps the
+    /// bits above it.
     #[test]
-    fn a_masked_write_combines_and_a_wide_destination_refuses_it() {
+    fn a_masked_write_combines_and_a_wide_destination_keeps_its_upper_bits() {
         // Mask 0x00ff: the high byte of the destination stays.
         let mut gc = INDEX;
         gc[4] = 0xf0000f;
@@ -1152,11 +1128,11 @@ mod tests {
         s.write(0, 31, 1, 0xabcd);
         write(&mut x, &s, [0, 0, 1, 8, 1, 1, 0], (0, 0), &[0x0100_0000]);
         assert_eq!(at(&s, 0, 0), 0xab00);
-        // Pixel 1 holds a word wider than the 16-bit target: nothing is drawn.
+        // Pixel 1 holds a word wider than the 16-bit target: the bits above it stay.
         s.write(1, 31, 1, 0x1_0000);
         write(&mut x, &s, [0, 0, 1, 8, 2, 1, 0], (0, 0), &[0x0202_0000]);
         assert_eq!(row(&s, 0, 2), [0xab00, 0x1_0000]);
-        assert_eq!(x.pixel_counts().bad_destination, 1);
+        assert_eq!(x.pixel_counts().bad_destination, 0);
         // XOR (operation 6) with the full mask reads the destination too.
         let mut gc = INDEX;
         gc[9] = 12;

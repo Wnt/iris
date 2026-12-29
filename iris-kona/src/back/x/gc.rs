@@ -232,9 +232,10 @@ impl Gc {
         self.mask != self.width_mask || !matches!(self.gx, 0 | 3 | 12 | 15)
     }
 
-    /// The word written for `source` over `destination`.
+    /// The word written for `source` over `destination`. A destination wider than the target, which
+    /// another window's pixel can be, keeps the bits above the target's.
     pub fn apply(&self, source: u32, destination: u32) -> u32 {
-        ((LogicOp::from_index(self.gx as u32).apply(source, destination) & self.mask) | (destination & !self.mask)) & self.width_mask
+        ((LogicOp::from_index(self.gx as u32).apply(source, destination) & self.mask) | (destination & !self.mask)) & self.width_mask | (destination & !self.width_mask)
     }
 }
 
@@ -618,7 +619,8 @@ mod tests {
             w[GC_WRITE_MASK_FIRST] = 0xf0053f;
             let gc = ok(&w);
             assert_eq!(gc.gx as u32, gx);
-            assert_eq!(gc.apply(0x195, 0x26a), (LogicOp::from_index(gx).apply(0x95, 0x6a) & 0x53) | (0x6a & 0xac));
+            // The destination's 0x200 is above the eight-bit target, and stays.
+            assert_eq!(gc.apply(0x195, 0x26a), (LogicOp::from_index(gx).apply(0x95, 0x6a) & 0x53) | (0x26a & 0x2ac));
             assert_eq!(gc.is_noop(), gx == 5);
             assert_eq!(gc.needs_destination(), gx != 5);
         }
