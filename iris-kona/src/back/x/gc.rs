@@ -172,6 +172,9 @@ impl Gc {
     ///   of them set is refused;
     /// - no colours, a full colour mask and bit 17 of the operation, the RGB form's, as the rest.
     ///
+    /// The copy takes the whole word: a window drawn by OpenGL keeps its alpha above the 24 colour
+    /// bits, and an indexed frame round it is moved by the same copy, so no word is out of range.
+    ///
     /// Any other context is refused. What the pack code 17 means to the pipe is unknown: the copy is
     /// read as a straight copy of each pixel's colour word under the logic operation (inferred).
     pub fn decode_window_copy(w: &[u32; GC_WORDS]) -> Option<(Gc, bool)> {
@@ -199,8 +202,8 @@ impl Gc {
                 target: Target::MainRgb8,
                 foreground: 0,
                 background: 0,
-                mask: 0xff_ffff,
-                width_mask: 0xff_ffff,
+                mask: u32::MAX,
+                width_mask: u32::MAX,
                 gx: (w[GC_BLEND_AND_LOGIC] / 2) as u8,
                 first_selector: buffer as u8,
                 second_selector: buffer as u8,
