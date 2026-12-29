@@ -112,6 +112,7 @@ The MIPS JIT (`iris-cpu/src/jitv2/`): design, Cranelift codegen, delay slots, in
 | [lockstep-must-disable-inline-memory.md](jitv2/lockstep-must-disable-inline-memory.md) | rule | jitv2_lockstep must disable the inline load/store path |
 | [mem-helper-batch-must-not-use-a-vec.md](jitv2/mem-helper-batch-must-not-use-a-vec.md) | rule | The memory-helper batch must not be collected in a `Vec` |
 | [nested-delay-slot-across-page-boundary.md](jitv2/nested-delay-slot-across-page-boundary.md) | rule | Nested delay slot across a page boundary (jitv2 codegen) |
+| [nested-delay-slot-runs-are-data.md](jitv2/nested-delay-slot-runs-are-data.md) | rule | A run of branches in each other's delay slots is data; compiling it cost n² slots, up to 55 s and 5.8 GB for one page |
 | [read-status-in-registers.md](jitv2/read-status-in-registers.md) | rule | JIT memory hooks return status in registers, never memory |
 | [retry-bail-in-delay-slot-must-arm-the-branch.md](jitv2/retry-bail-in-delay-slot-must-arm-the-branch.md) | rule | A retry bail out of an inlined delay slot must arm the branch |
 | [smc-writes-to-executing-page.md](jitv2/smc-writes-to-executing-page.md) | design | Self-modifying writes onto the page being executed (`jitv2_smc_check`) |
