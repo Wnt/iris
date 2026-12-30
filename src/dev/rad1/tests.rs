@@ -1685,8 +1685,8 @@ fn register_0x84_stores_what_is_written() {
     assert_eq!(rd(&r, 0x84), 0);
 }
 
-/// The MediaIO driver never writes the counter's control word, yet its
-/// start-up requires register 0x30 to advance by 3 in 10 us.
+/// The MediaIO start-up requires register 0x30 to advance by 3 in 10 us,
+/// whatever it wrote to the control word before.
 #[test]
 fn the_mediaio_counter_runs_from_reset_and_through_a_reset() {
     let r = mediaio_on(stepped());
@@ -1700,6 +1700,29 @@ fn the_mediaio_counter_runs_from_reset_and_through_a_reset() {
     let b = rd(&r, 0x30);
     at(&r, 30_000);
     assert!(rd(&r, 0x30).wrapping_sub(b) >= 3, "a card reset does not stop it");
+}
+
+/// IRIX clears the MediaIO counter, notes the system time and counts from
+/// there: in 800 ns ticks after 4 then 0, in 960 ns ticks after 6 then 2. A
+/// counter that kept its old value and rate gave the audio library times
+/// minutes away from the system's, and a movie's picture waited for them.
+#[test]
+fn the_mediaio_control_words_clear_the_counter_and_choose_its_tick() {
+    let r = mediaio_on(stepped());
+    r.state().config().write(4, BAR as u32);
+    r.state().config().write(1, PCI_COMMAND_MEMORY_ON);
+    at(&r, 5_000_000);
+    wr(&r, 0x40, 0);
+    assert!(rd(&r, 0x30) > 5_000, "only a held counter is started again");
+    for (hold, run, tick) in [(4, 0, 800), (6, 2, 960)] {
+        wr(&r, 0x40, hold);
+        let t = r.now();
+        at(&r, t + 7_000);
+        assert_eq!(rd(&r, 0x30), 0, "cleared and held");
+        wr(&r, 0x40, run);
+        at(&r, t + 7_000 + tick * 1_000 + 5);
+        assert_eq!(rd(&r, 0x30), 1_000);
+    }
 }
 
 /// The Octane's counter waits for its control words (see

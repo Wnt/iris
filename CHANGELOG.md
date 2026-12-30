@@ -15,6 +15,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- O2: movies keep their picture and sound together on a busy host.
+- Onyx2: movies with sound show their picture instead of standing on the first frame.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Onyx2: objects coloured per vertex keep their colours under lighting (OpenGL Performer's town had grey grass), and
@@ -25,6 +27,9 @@ hashes are given where a change is easiest to understand by reading the commit.
   draws.
 - The control socket's `MOVEA` no longer throws the pointer past its target while the guest is busy drawing.
 - An Octane whose process was stopped for hours (SIGSTOP) and continued answers the mouse at once; it could take a minute.
+- Indy and Indigo2 XZ: IRIX programs with several GL windows (`fractal` on IRIX 4.0.5) no longer draw into the wrong
+  window, and a snapshot from a slower host no longer makes IRIX reset the graphics board ("VDMA TIMEOUT").
+- Indy and Indigo2: a snapshot restore or a reset no longer leaves the guest losing about half the packets it sends.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
   cores an unset `[graphics] threads` runs one fewer draw thread: both leave a small 2-core machine's cores for the guest.
 

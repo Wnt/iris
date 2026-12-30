@@ -316,6 +316,44 @@ fn fin2_handshakes_for_gr2start_and_context_switch() {
     assert!(!fin2(g));
 }
 
+/// IRIX 4.0.5's Gr2PcxSwap ends with 0x1E0 and does not wait for its FIN2.
+/// When the next switch acks FIN2 while the 0x1E0 is still queued, only the
+/// new GE_HQMSAV may answer: the kernel reads the outgoing owner next.
+#[test]
+fn unwaited_fin2_does_not_answer_the_next_command() {
+    let g = &live_gr2(Gr2Variant::Xz);
+    start_405(g);
+    let fin2 = |g: &Gr2| r32(g, 0x6a040) & 2 != 0;
+    let late = |cmds: &dyn Fn()| {
+        g.wait_idle();
+        g.stop();
+        cmds();
+        assert!(!fin2(g), "FIN2 while the commands are queued");
+        g.start();
+        g.wait_idle();
+    };
+    for token in [hq2::HQ_PCX_1E0, hq2::HQ_PCX_1E6] {
+        late(&|| {
+            w32(g, 0x6a04c, 0);
+            cmd(g, token, 0);
+            w32(g, 0x6a04c, 0);
+            // The new request without its last word: nothing answers yet.
+            cmd(g, hq2::GE_HQMSAV, 0x74);
+            data(g, 0);
+        });
+        assert!(!fin2(g), "the older command's FIN2 answered the new request");
+        data(g, 2);
+        g.wait_idle();
+        assert!(fin2(g), "the new request finishes");
+        // Not acked again: its own FIN2 stands.
+        late(&|| {
+            w32(g, 0x6a04c, 0);
+            cmd(g, token, 0);
+        });
+        assert!(fin2(g), "a waited-for command still finishes");
+    }
+}
+
 /// IRIX 4.0.5's Gr2Start writes the microcode start argument to FIFO word 0
 /// instead of PUC_DATA, then waits for FIN2 the same way.
 #[test]
