@@ -739,6 +739,9 @@ impl BusDevice for MemoryController {
             REG_DMA_COUNT => BusRead32::ok(self.giodma.state.lock().count),
             REG_DMA_RUN => {
                 let mut state = self.giodma.state.lock();
+                if state.run_real && self.dma_running() {
+                    self.giodma.done.wait_for(&mut state, DMA_POLL_HOLD);
+                }
                 // Bit 6 is DMA Busy
                 let val = state.run;
                 if !state.run_real {
@@ -1392,6 +1395,27 @@ mod tests {
         assert_eq!(sysid, 0x0000_0013, "Indigo2-class (fullhouse) SYSID — Rev C on both profiles, see MAME mc.cpp");
         let gio_arb = fullhouse.read32((MC_BASE + REG_GIO64_ARB) as u64).data;
         assert_eq!(gio_arb & 0x400, 0, "fullhouse dual GIO — ONE_GIO clear");
+    }
+
+    /// The guest counts DMA_RUN polls: while a transfer runs, each must take
+    /// host time, and none must once it has ended.
+    #[test]
+    fn a_poll_of_a_running_transfer_takes_time() {
+        let mc = MemoryController::new(Arc::new(Mutex::new(Eeprom93c56::new())), true, [0u32; 4]);
+        mc.running.store(true, Ordering::Relaxed); // no worker: the transfer never ends
+        let poll = || mc.read32(MC_BASE as u64 + REG_DMA_RUN as u64).data;
+        let mut state = mc.giodma.state.lock();
+        (state.run_real, state.run) = (true, DMA_RUN_RUN);
+        drop(state);
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert_eq!(poll() & DMA_RUN_RUN, DMA_RUN_RUN);
+        }
+        assert!(start.elapsed() >= DMA_POLL_HOLD * 900, "{:?}", start.elapsed());
+        mc.giodma.state.lock().run_real = false;
+        poll(); // the latched bit
+        assert_eq!(poll() & DMA_RUN_RUN, 0);
+        mc.running.store(false, Ordering::Relaxed);
     }
 
     #[test]

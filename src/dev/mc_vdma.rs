@@ -150,7 +150,16 @@ pub struct GioDmaState {
 pub struct GioDma {
     pub state: Mutex<GioDmaState>,
     pub cond: Condvar,
+    /// Signalled when a transfer ends: see `DMA_POLL_HOLD`.
+    pub done: Condvar,
 }
+
+/// Host time a DMA_RUN read of a running transfer may take. IRIX gives a
+/// transfer 500,000 polls a DELAY(1) apart, half a second on the machine. The
+/// JIT runs that loop in 30 ms, less than a busy host may keep the worker
+/// waiting, and IRIX then resets the graphics board under a healthy transfer.
+/// See clanker/gr2/vdma-timeout-and-tracing.md.
+pub const DMA_POLL_HOLD: std::time::Duration = std::time::Duration::from_micros(10);
 
 impl GioDma {
     pub(crate) fn new() -> Self {
@@ -173,6 +182,7 @@ impl GioDma {
                 run_real: false,
             }),
             cond: Condvar::new(),
+            done: Condvar::new(),
         }
     }
 }
@@ -1196,7 +1206,7 @@ impl MemoryController {
     /// The MC-DMA thread body: wait for a run signal, latch, dispatch, retire.
     pub(crate) fn dma_worker(&self) {
         let giodma = self.giodma().clone();
-        let (lock, cvar) = (&giodma.state, &giodma.cond);
+        let (lock, cvar, cvar_done) = (&giodma.state, &giodma.cond, &giodma.done);
 
         let mut state = lock.lock();
         while self.dma_running() {
@@ -1277,6 +1287,7 @@ impl MemoryController {
             }
             state.run_real = false;
             state.run |= state.cause & 0xF;
+            cvar_done.notify_all();
         }
     }
 
