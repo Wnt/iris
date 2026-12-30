@@ -52,6 +52,21 @@ const CTRL_MASK: u64 = 0x6e0;
 const PTR_MASK: u32 = 0xfe0;
 const BLOCK: u32 = 32;
 
+/// One count of the UST stamp, in nanoseconds.
+const UST_NS: u64 = 960;
+
+/// Frames an output waits for a late writer before it plays silence: 50 ms.
+/// IRIX's timer tick writes about a millisecond ahead of the read pointer. An
+/// O2's tick is never late; ours is whenever the host runs something else
+/// for a few milliseconds. Silence played there counts in the MSC, as the
+/// spec has it, but not in IRIX's count of what it wrote, so every such gap
+/// put a program's idea of the sound's position further from the truth:
+/// mediaplayer waited a little longer at each Play and then dropped the
+/// pictures it had missed.
+fn late_limit(rate: u32) -> u64 {
+    rate as u64 / 20
+}
+
 /// The ISA interrupt status bits this block owns, and its CRIME line.
 pub const ISA_AUDIO_MASK: u64 = 0xff;
 pub const CRIME_LINE: u32 = 6;
@@ -476,10 +491,12 @@ impl MaceAudio {
         }
     }
 
-    /// An output channel is playing from a ring with data: the pump passes again soon,
-    /// since IRIX keeps its write pointer only 2 ms ahead of the read pointer it reads.
+    /// An output channel is playing from a ring with data, or waits for its writer: the pump
+    /// passes again soon, since IRIX keeps its write pointer only 2 ms ahead of the read
+    /// pointer it reads. (A ring found empty used to slow the pump down, and the writer, a
+    /// few frames ahead of a pointer that then moved every 2 ms, never caught up.)
     pub fn active(&self) -> bool {
-        self.st.lock().ch[1..].iter().any(|c| c.running() && c.depth() != 0)
+        self.st.lock().ch[1..].iter().any(|c| c.running() && (c.depth() != 0 || c.dry as u64 <= late_limit(c.rate)))
     }
 
     fn catch_up(&self, io: &AudioIo) {
@@ -536,10 +553,18 @@ impl MaceAudio {
             rates[out] = rate;
             let (due, stale) = c.due(now, rate);
             self.meter.skipped(n, Skip::Stale, stale);
-            let mut dry = 0;
+            let (mut dry, mut moved) = (0, 0);
             for _ in 0..due {
                 let mut item = (0i16, 0i16);
                 if c.depth() == 0 {
+                    let limit = late_limit(rate);
+                    if due - moved <= limit && c.dry as u64 <= limit {
+                        // The writer is late, and only as late as a host's
+                        // scheduler makes it: these frames wait for it. One
+                        // that stays away gets silence for them too.
+                        c.done -= due - moved;
+                        break;
+                    }
                     dry += 1;
                     c.dry = c.dry.saturating_add(1);
                 } else {
@@ -564,11 +589,16 @@ impl MaceAudio {
                         c.rptr = (c.rptr + BLOCK) & PTR_MASK;
                     }
                 }
-                c.msc = c.msc.wrapping_add(1);
-                c.ust = io.ust;
+                moved += 1;
                 pcm[out].push(item);
             }
-            self.meter.add(n, due - dry);
+            if moved != 0 {
+                // The stamp is when the last of these was due, which is
+                // earlier than now by the frames that wait.
+                c.msc = c.msc.wrapping_add(moved as u32);
+                c.ust = io.ust.wrapping_sub(((due - moved) * 1_000_000_000 / UST_NS / rate as u64) as u32);
+            }
+            self.meter.add(n, moved - dry);
             self.meter.skipped(n, Skip::Dry, dry);
         }
         if pcm.iter().any(|p| !p.is_empty()) {
@@ -866,7 +896,7 @@ mod tests {
         write_codec(&a, 15, 1 << 8);
         write_codec(&a, 27, 1 << 8);
         a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
-        a.write(MACE_AUDIO + 0x50, 32 * u64::from(BLOCK));
+        a.write(MACE_AUDIO + 0x50, 64 * u64::from(BLOCK));
         let io = AudioIo { ram: &ram, ring_base: 0x0010_0000, ust: 0 };
         a.poll(&io);
         clock.step(10_000_000);
@@ -911,8 +941,11 @@ mod tests {
         a.poll(&io);
         clock.step(1_000_000);
         a.poll(&io); // 8 frames due at 8 kHz: the ring's
+        clock.step(50_000_000);
+        a.poll(&io); // 400 more, which wait for the writer: the ring is empty
+        assert_eq!(a.msc_ust(1) >> 32, 8);
         clock.step(1_000_000);
-        a.poll(&io); // 8 more: the ring is empty
+        a.poll(&io); // 8 more than may wait: silence for those
         let want = |frames: Vec<(i16, i16)>| {
             let mut rec = vec![0u8]; // the first DAC
             rec.extend_from_slice(&8000u32.to_le_bytes());
@@ -1004,9 +1037,9 @@ mod tests {
         assert_eq!(a.isa_bits() & 0x10, 0, "half full is not below half");
         let io = AudioIo { ram: &ram, ring_base, ust: 7 };
         a.poll(&io);
-        clock.step(60_000_000);
+        clock.step(20_000_000);
         a.poll(&io);
-        // 8000 Hz for ~60 ms: ~480 pairs, ~120 blocks... capped by the ring.
+        // 8000 Hz for 20 ms: 160 of the ring's 256 pairs.
         let rp = a.read(MACE_AUDIO + 0x48) as u32;
         assert!(rp > 0, "the engine moved its read pointer");
         assert_eq!(a.read(MACE_AUDIO + 0x58) as u32, 0x800u32.wrapping_sub(rp) & PTR_MASK);
@@ -1041,7 +1074,7 @@ mod tests {
             }
             a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
             let io = AudioIo { ram: &ram, ring_base, ust: 0 };
-            for step in 0..4000u64 {
+            for step in 0..40000u64 {
                 clock.step(if step == 0 { 0 } else { 50_000 });
                 if step % 20 == 0 {
                     let rptr = a.read(MACE_AUDIO + 0x48);
@@ -1057,7 +1090,58 @@ mod tests {
         assert!(gaps > 0, "a pointer only as fresh as a 2 ms pass let the ring run dry");
         let (gaps, frames) = run(true);
         assert_eq!(gaps, 0, "the ring never ran dry");
-        assert!((1590..=1600).contains(&frames), "200 ms at 8 kHz played, got {frames}");
+        assert!((15990..=16000).contains(&frames), "2 s at 8 kHz played, got {frames}");
+    }
+
+    /// IRIX's 1 ms tick comes 5 ms late now and then, as on a busy host. The
+    /// ring waits for it: no silence is counted between the frames written,
+    /// so the MSC stays with what was written, and the stamp stays with the
+    /// clock. A writer that has stopped gets silence as before.
+    #[test]
+    fn a_late_writer_is_waited_for() {
+        let ram = O2Memory::single(8 << 20);
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
+        a.write(MACE_AUDIO, 0);
+        write_codec(&a, 28, 0x0800);
+        write_codec(&a, 17, 11025);
+        write_codec(&a, 15, 1 << 8);
+        write_codec(&a, 27, 1 << 8);
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        let mut t = 0u64;
+        let mut pass = |a: &MaceAudio, ns: u64| {
+            clock.step(ns);
+            t += ns;
+            a.poll(&AudioIo { ram: &ram, ring_base: 0x0010_0000, ust: (t / UST_NS) as u32 });
+        };
+        let mut read = 0;
+        let mut last = 0;
+        for ms in 0..2000u64 {
+            // Late by 5 ms in every 100.
+            if ms % 100 >= 5 {
+                let rptr = a.read(MACE_AUDIO + 0x48);
+                read += (rptr as u32).wrapping_sub(last) & PTR_MASK;
+                last = rptr as u32;
+                a.write(MACE_AUDIO + 0x50, rptr + 13 * 8);
+            }
+            for _ in 0..10 {
+                pass(&a, 100_000);
+                assert!(a.active(), "the pump stays awake for a late writer");
+            }
+        }
+        let pair = a.msc_ust(1);
+        let (msc, ust) = (pair >> 32, pair as u32 as u64);
+        assert_eq!(a.gaps[0].load(Ordering::Relaxed), 0);
+        // The pointer moves by blocks of 4 and was last read 1 ms ago.
+        assert!((0..=20).contains(&(msc as i64 - (read / 8) as i64)), "MSC {msc}, {} read", read / 8);
+        let due = ust * UST_NS / 1000 * 11025 / 1_000_000;
+        assert!(due.abs_diff(msc) <= 1, "MSC {msc} at UST {ust}: {due} due");
+        // Nobody writes any more: 100 ms of silence is counted.
+        for _ in 0..1000 {
+            pass(&a, 100_000);
+        }
+        assert!((a.msc_ust(1) >> 32) - msc >= 1100);
+        assert!(!a.active(), "and the pump rests");
     }
 
     /// Detached host outputs for both DACs, and the host that hears the first. The service
