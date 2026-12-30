@@ -601,6 +601,23 @@ impl Board {
         self.planes_in(x, y, x, y).stencil.store1(x as i32, y as i32, value);
     }
 
+    /// The window row of a DMA image's first source row and the step to the
+    /// next, from the raster box when it is this image's: `w` by `h` at `x`.
+    /// The box runs from the first source row to the last, upward for
+    /// glDrawPixels at zoom 1, 1 and downward at zoom 1, -1, as a burst
+    /// image's does. The library sends it before the BEGIN-0xa of a DMA
+    /// image, so it is read from the words, which BEGIN keeps.
+    fn image_box_rows(&self, x: u32, w: u32, h: u32) -> Option<(i64, i64)> {
+        let at = |i: u32| f32::from_bits(self.image.box_words[i as usize]) as i64;
+        let (x1, y1) = (at(image::BOX_X1_INDEX), at(image::BOX_Y1_INDEX));
+        let (x2, y2) = (at(image::BOX_X2_INDEX), at(image::BOX_Y2_INDEX));
+
+        if x1.min(x2) != x as i64 || (x2 - x1).abs() != w as i64 || (y2 - y1).abs() != h as i64 {
+            return None;
+        }
+        Some(if y2 < y1 { (y1 - 1, -1) } else { (y1, 1) })
+    }
+
     /// Stage the pixel bytes first so a failed source read cannot leave a
     /// partially painted rectangle. Entry lengths count pixels; row gaps advance
     /// the address cursor only while the current entry has bytes remaining.
@@ -619,7 +636,8 @@ impl Board {
         let depth_stencil = dma_depth_stencil_write(hdr);
         let form = dma_draw_sentinel_form(hdr, &mut top_down);
         let psize = if depth_stencil.is_some() { 4 } else { form.as_ref().map_or(0, |f| f.bytes) };
-        // APPROXIMATION: the window's height, for a top-down write's bottom-up y,
+        // APPROXIMATION, for a write whose raster box does not match it: the
+        // window's height, for a top-down write's bottom-up y,
         // taken from the clip box's last row; the header carries no height. A
         // capture with a scissor box smaller than the window would tell this
         // rule from the board's own.
@@ -680,16 +698,17 @@ impl Board {
             out += rowbytes as u64;
         }
 
+        let boxed = self.image_box_rows(x, w, h);
         let swap = hdr[dma::HDR_CONTROL] & image::HEADER_SWAP != 0;
         for r in 0..h {
             for c in 0..w {
                 let off = ((r as u64) * (rowbytes as u64) + (c as u64) * (psize as u64)) as usize;
                 let src = &payload[off..];
                 let px = (x as i64) + (c as i64) + self.win.origin[0] as i64;
-                let py = (if top_down {
-                    rows - (y as i64) - (h as i64) + (r as i64)
-                } else {
-                    (y as i64) + (h as i64) - 1 - (r as i64)
+                let py = (match boxed {
+                    Some((first, step)) => first + step * r as i64,
+                    None if top_down => rows - (y as i64) - (h as i64) + (r as i64),
+                    None => (y as i64) + (h as i64) - 1 - (r as i64),
                 }) + self.win.origin[1] as i64;
                 if let Some(plane) = depth_stencil {
                     let value = be32(&src[..4]);

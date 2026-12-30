@@ -41,11 +41,8 @@ fn burst_image_groups(s: &mut Board, bounds: (u32, u32, u32, u32), groups: &[(u3
     burst_image_groups_at(s, bounds, 0.0, groups);
 }
 
-/// The same with the box's depth operands (6 and 9) set to z, as the
-/// library sends them for a depth-tested image.
-fn burst_image_groups_at(s: &mut Board, (x1, y1, x2, y2): (u32, u32, u32, u32), z: f32, groups: &[(u32, &[(u32, &[u32])])]) {
-    cmd(s, select(reg::GL_BEGIN));
-    cmd(s, gl_cmd::PRIMITIVE_IMAGE);
+/// The raster box record: the image's corners and its depth.
+fn raster_box(s: &mut Board, (x1, y1, x2, y2): (u32, u32, u32, u32), z: f32) {
     cmd(s, consts::cmd::IMAGE_BOX);
     for i in 0..10 {
         let v = match i {
@@ -58,6 +55,14 @@ fn burst_image_groups_at(s: &mut Board, (x1, y1, x2, y2): (u32, u32, u32, u32), 
         };
         cmd(s, v.to_bits());
     }
+}
+
+/// The same with the box's depth operands (6 and 9) set to z, as the
+/// library sends them for a depth-tested image.
+fn burst_image_groups_at(s: &mut Board, (x1, y1, x2, y2): (u32, u32, u32, u32), z: f32, groups: &[(u32, &[(u32, &[u32])])]) {
+    cmd(s, select(reg::GL_BEGIN));
+    cmd(s, gl_cmd::PRIMITIVE_IMAGE);
+    raster_box(s, (x1, y1, x2, y2), z);
     for &(header, bursts) in groups {
         cmd(s, consts::cmd::IMAGE_HEADER);
         cmd(s, header);
@@ -433,6 +438,29 @@ fn a_depth_or_stencil_image_by_dma_writes_its_own_plane() {
     assert_eq!(stencil_at(&s, 31, 40), 0xc7);
     assert_eq!(s.depth_load(30, 40), 0x0012_3456, "a stencil write leaves depth");
     assert_eq!(pixel(&s, 0, 30, 40), READ_PIXEL, "and colour");
+}
+
+/// A DMA image's rows go the way its raster box runs: down the window for
+/// glPixelZoom(1, -1), as the media player draws a movie, and up it at zoom
+/// 1, 1. The library sends the box before the BEGIN-0xa.
+///
+/// Traced on IRIX 6.5's mediaplayer.
+#[test]
+fn a_dma_image_runs_the_way_its_box_does() {
+    let rows: Vec<u8> = [0xff00_0011u32, 0xff00_0011, 0xff00_0022, 0xff00_0022].iter().flat_map(|p| p.to_be_bytes()).collect();
+    let draw = |y1: u32, y2: u32| {
+        let (mut s, ram) = read_window();
+        raster_box(&mut s, (30, y1, 32, y2), 0.0);
+        cmd(&mut s, select(reg::GL_BEGIN));
+        cmd(&mut s, gl_cmd::PRIMITIVE_IMAGE);
+        ram.put(PAGE_A, &rows);
+        put_table(&ram, TABLE, [dma::SENTINEL_DRAW, 40 << 16 | 30, 0x50, 2 << 16 | 2, 0x8003_5000, 0, 8, 0x7a01_016c], &[pte(PAGE_A, 16)]);
+        descriptor(&mut s, TABLE);
+        [pixel(&s, 0, 30, 40) >> 24, pixel(&s, 0, 30, 41) >> 24]
+    };
+
+    assert_eq!(draw(40, 42), [0x11, 0x22], "downward: the first row is the top one");
+    assert_eq!(draw(42, 40), [0x22, 0x11], "upward: the first row is the bottom one");
 }
 
 /// The burst carries no size field, so the plane comes from the write-mask
