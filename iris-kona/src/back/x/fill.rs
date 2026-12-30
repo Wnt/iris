@@ -59,7 +59,8 @@
 //! planes not held are the overlays, the popup planes and the display-ID plane,
 //! which the display step takes. The two-buffer RGB form (configuration 4, buffer selector 3)
 //! paints both colour words of a double-buffered window, the word the X path draws and the one
-//! after it (inferred: the selector's value 3 meaning both buffers). A request is checked whole
+//! after it (inferred: the selector's value 3 meaning both buffers), and the two-buffer overlay
+//! form (configuration 0x28, the same selector) both overlay planes. A request is checked whole
 //! before any pixel is written, so a refusal draws nothing. That a data run is the next box's or rectangle's words, and that a
 //! run of odd length is dropped, are inferred from the senders.
 //!
@@ -180,7 +181,7 @@ pub(super) struct Plan<'a> {
     clips: &'a [[i32; 4]],
     pub(super) stipple: Option<StipplePattern>,
     pub(super) needs: bool,
-    /// The second colour buffer's words, when the context paints both buffers at once.
+    /// The second buffer's words, when the context paints both buffers at once.
     back: Option<WordArray<'a>>,
 }
 
@@ -211,13 +212,17 @@ impl<'a> Plan<'a> {
         Plan::build(x, surface, gc, stipple, false)
     }
 
-    /// `with_gc`, where `both` lets the two-buffer RGB form (configuration 4, buffer selector 3)
-    /// plan: the fills draw it into both colour words (see `request`), and the transfers, which do
-    /// not, refuse it.
+    /// `with_gc`, where `both` lets the two-buffer forms plan, RGB (configuration 4, buffer selector
+    /// 3) and overlay: the fills draw them into both buffers' words (see `request`), and the
+    /// transfers, which do not, refuse them.
     #[inline(always)]
     fn build(x: &'a XState, surface: &Surface<'a>, gc: Gc, stipple: Option<StipplePattern>, both: bool) -> Result<Option<Plan<'a>>, Refused> {
-        let two_buffers = gc.target == Target::MainRgb8 && gc.raw[GC_FRAMEBUFFER_CONFIG] == 4 && gc.first_selector == 3;
-        if (two_buffers && !both) || gc.target == Target::OverlayBoth {
+        let second = match gc.target {
+            Target::MainRgb8 if gc.raw[GC_FRAMEBUFFER_CONFIG] == 4 && gc.first_selector == 3 => Some(crate::back::textport::COLOUR_WORD + 1),
+            Target::OverlayBoth => Some(OVERLAY1_PLANE),
+            _ => None,
+        };
+        if second.is_some() && !both {
             return Err(Refused::Target);
         }
         if gc.is_noop() {
@@ -228,13 +233,11 @@ impl<'a> Plan<'a> {
         let array = match gc.target {
             Target::MainCi8 | Target::MainIndex16 | Target::MainRgb8 => surface.array(),
             Target::Did => surface.sibling(DID_PLANE).array(),
-            Target::Overlay0 => surface.sibling(OVERLAY0_PLANE).array(),
+            Target::Overlay0 | Target::OverlayBoth => surface.sibling(OVERLAY0_PLANE).array(),
             Target::Overlay1 => surface.sibling(OVERLAY1_PLANE).array(),
             Target::Popup => surface.sibling(POPUP_PLANE).array(),
-            Target::OverlayBoth => unreachable!("refused above"),
         };
-        // The word after the colour word is the second buffer's.
-        let back = two_buffers.then(|| surface.sibling(crate::back::textport::COLOUR_WORD + 1).array());
+        let back = second.map(|word| surface.sibling(word).array());
         let needs = gc.needs_destination();
         let clips = if x.clip_rects().len() > 1 { x.clip_rects() } else { &[] };
         Ok(Some(Plan { gc, pitch: array.pitch(), array, height: height as i64, bounds: x.bounds(width, height), clips, stipple, needs, back }))
@@ -904,6 +907,24 @@ mod tests {
         x.command(0x129, &one);
         x.draw_command(&d, X_BOX, &[pack(10, 10), pack(12, 12)]);
         assert_eq!((s.read(10, 31 - 10, 1), s.read(10, 31 - 10, 2)), (colour, 0));
+    }
+
+    /// The two-buffer overlay form (configuration 0x28, buffer selector 3) paints both overlay
+    /// planes. The server clears an overlay window's pixels so when the window goes away, and a
+    /// refused clear left what was drawn there on the screen for good.
+    #[test]
+    fn the_two_buffer_overlay_form_clears_both_overlay_planes() {
+        let (mut x, s) = rig();
+        let d = Surface::new(&s, 1);
+        for word in [1, OVERLAY0_PLANE, OVERLAY1_PLANE] {
+            s.write(3, 31 - 4, word, 3);
+            s.write(9, 31 - 9, word, 3);
+        }
+        x.command(0x129, &[0, 0, 0, 0, 0xf0_0fff, 0, 0x28, 3, 0, 6, 0, 1, 1]);
+        x.draw_command(&d, X_BOX, &[pack(2, 3), pack(5, 7)]);
+        assert_eq!([1, OVERLAY0_PLANE, OVERLAY1_PLANE].map(|w| s.read(3, 31 - 4, w)), [3, 0, 0], "inside, the overlay alone");
+        assert_eq!([1, OVERLAY0_PLANE, OVERLAY1_PLANE].map(|w| s.read(9, 31 - 9, w)), [3; 3], "outside");
+        assert_eq!((x.fills.drawn, x.fills.other_target), (1, 0));
     }
 
     /// A pixel in two overlapping clip rectangles is painted once: under xor a
