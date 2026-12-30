@@ -58,10 +58,12 @@
 //! * The counter at 0x30 starts on the control word at 0x40 on the Octane
 //!   card: the values the Octane driver writes are 0x0e then 0x0a to enable
 //!   and 0x02 to disable. Reading them as hold, run and stop, and taking run
-//!   only after hold, is the model's; no source gives the bits' meaning. The
-//!   MediaIO card's driver never writes the control word and needs the
-//!   counter to advance, so there it runs from reset and a card reset does
-//!   not stop it.
+//!   only after hold, is the model's; no source gives the bits' meaning.
+//! * The MediaIO card's counter runs from reset, and a card reset does not
+//!   stop it. Its driver writes 0x40 as 4 then 0, or 6 then 2, notes the
+//!   system time and from then on takes the counter for the time since, in
+//!   800 ns ticks after the first pair and 960 ns after the second. So 4 and
+//!   6 clear and hold it, 0 and 2 start it at that tick.
 //! * Registers no source gives a meaning (see the `REG_UNSOURCED_*` names)
 //!   store what is written and read it back.
 //! * A BAR0 access the model does not recognise is logged and reads zero.
@@ -116,6 +118,14 @@ const DESC_RAM_LAST: u32 = DMA_BANK_FIRST + DESC_RAM_ENTRIES * DESC_RAM_ENTRY_BY
 const DMA_MAX_BYTES: u64 = 1 << 20;
 
 const UST_NS_PER_TICK: i64 = 960;
+/// The MediaIO card's other tick, the Origin's 1.25 MHz system clock.
+const UST_SYSTEM_NS_PER_TICK: i64 = 800;
+/// The MediaIO card's words for the counter: clear and hold, then run, from
+/// the system clock or from the card's own.
+const MEDIAIO_UST_HOLD_SYSTEM: u32 = 4;
+const MEDIAIO_UST_RUN_SYSTEM: u32 = 0;
+const MEDIAIO_UST_HOLD_OWN: u32 = 6;
+const MEDIAIO_UST_RUN_OWN: u32 = 2;
 const NS_PER_SEC: u64 = 1_000_000_000;
 /// The rate of a clock generator no guest has programmed.
 const FREQ_ANALOG: u64 = 44100;
@@ -335,6 +345,7 @@ struct State {
     clock: [Rate; NUM_CG],
     ust_count: u32,
     ust_phase: i64,
+    ust_tick_ns: i64,
     ust_enabled: bool,
     ust_armed: bool,
     ust_last_ns: i64,
@@ -370,6 +381,7 @@ impl State {
             clock: [Rate::hz(FREQ_ANALOG); NUM_CG],
             ust_count: 0,
             ust_phase: 0,
+            ust_tick_ns: UST_NS_PER_TICK,
             ust_enabled: ust_free_running,
             ust_armed: false,
             ust_last_ns: now,
@@ -390,7 +402,7 @@ impl State {
         if self.ust_enabled {
             ticks += ns - self.ust_last_ns;
         }
-        self.ust_count.wrapping_add(ticks.div_euclid(UST_NS_PER_TICK) as u32)
+        self.ust_count.wrapping_add(ticks.div_euclid(self.ust_tick_ns) as u32)
     }
 
     /// A channel's sample rate.
@@ -448,10 +460,28 @@ impl State {
     fn ust_update(&mut self, now: i64) {
         if self.ust_enabled && now > self.ust_last_ns {
             let total = now - self.ust_last_ns + self.ust_phase;
-            self.ust_count = self.ust_count.wrapping_add((total / UST_NS_PER_TICK) as u32);
-            self.ust_phase = total % UST_NS_PER_TICK;
+            self.ust_count = self.ust_count.wrapping_add((total / self.ust_tick_ns) as u32);
+            self.ust_phase = total % self.ust_tick_ns;
         }
         self.ust_last_ns = now;
+    }
+
+    /// The MediaIO card's control word (see the module notes): 4 and 6 clear
+    /// and hold the counter, 0 and 2 start a held one.
+    fn mediaio_ust_control(&mut self, val: u32, now: i64) -> Option<()> {
+        self.ust_update(now);
+        match val {
+            MEDIAIO_UST_HOLD_SYSTEM | MEDIAIO_UST_HOLD_OWN => {
+                (self.ust_count, self.ust_phase) = (0, 0);
+                (self.ust_enabled, self.ust_armed) = (false, true);
+            }
+            MEDIAIO_UST_RUN_SYSTEM | MEDIAIO_UST_RUN_OWN if self.ust_armed => {
+                self.ust_tick_ns = if val == MEDIAIO_UST_RUN_SYSTEM { UST_SYSTEM_NS_PER_TICK } else { UST_NS_PER_TICK };
+                (self.ust_enabled, self.ust_armed) = (true, false);
+            }
+            _ => return None,
+        }
+        Some(())
     }
 
     /// Whether the descriptor set `ring` is programmed for a transfer with
@@ -656,8 +686,7 @@ pub struct Inner {
     /// Whether 0x88 and 0x8c mute the output: the Octane's card only.
     mute_words: bool,
     /// Whether the counter at 0x30 runs from reset, with no control write:
-    /// the MediaIO card only. Its driver never writes the control word, yet
-    /// requires the counter to advance.
+    /// the MediaIO card only, whose control words also choose the tick.
     ust_free_running: bool,
     me: Weak<Inner>,
 }
@@ -978,6 +1007,9 @@ impl Inner {
         // reading of them (see the module notes).
         if off == REG_UST_CONTROL && width == 4 {
             self.sync_all(s, now);
+            if self.ust_free_running {
+                return s.mediaio_ust_control(val, now);
+            }
             match val {
                 UST_CTRL_HOLD => {
                     s.ust_update(now);
@@ -1468,6 +1500,9 @@ impl State {
                 return Err(format!("chan: {} links to descriptor {}, the card has {DESC_RAM_ENTRIES}", info.name, c.next));
             }
         }
+        if self.ust_tick_ns <= 0 {
+            return Err(format!("ust_tick_ns: {}", self.ust_tick_ns));
+        }
         if u64::from(self.status_slots) > SLOT_MAX {
             return Err(format!("status_slots: {}, at most {SLOT_MAX}", self.status_slots));
         }
@@ -1547,6 +1582,7 @@ impl Saveable for Rad1 {
             .u64s("clock", &rates)
             .u32("ust_count", s.ust_count)
             .u64("ust_phase", s.ust_phase as u64)
+            .u64("ust_tick_ns", s.ust_tick_ns as u64)
             .bool("ust_enabled", s.ust_enabled)
             .bool("ust_armed", s.ust_armed)
             .u64("ust_last_ns", s.ust_last_ns as u64)
@@ -1632,6 +1668,8 @@ impl Saveable for Rad1 {
             clock: std::array::from_fn(|g| Rate { num: rates[2 * g], den: rates[2 * g + 1] }),
             ust_count: field_u32(v, "ust_count")?,
             ust_phase: field_u64(v, "ust_phase")? as i64,
+            // A save from before the MediaIO card's 800 ns tick has none.
+            ust_tick_ns: if v.get("ust_tick_ns").is_some() { field_u64(v, "ust_tick_ns")? as i64 } else { UST_NS_PER_TICK },
             ust_enabled: field_bool(v, "ust_enabled")?,
             ust_armed: field_bool(v, "ust_armed")?,
             ust_last_ns: field_u64(v, "ust_last_ns")? as i64,

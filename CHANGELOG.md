@@ -16,6 +16,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Machines
 
 - O2: movies keep their picture and sound together on a busy host.
+- Onyx2: movies with sound show their picture instead of standing on the first frame.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 XZ: IRIX programs with several GL windows (`fractal` on IRIX 4.0.5) no longer draw into the wrong
