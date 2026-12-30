@@ -155,9 +155,10 @@ pub struct GioDma {
 }
 
 /// Host time a DMA_RUN read of a running transfer may take. IRIX gives a
-/// transfer 500,000 polls a DELAY(1) apart, half a second on the machine. The
-/// JIT runs that loop in 30 ms, less than a busy host may keep the worker
-/// waiting, and IRIX then resets the graphics board under a healthy transfer.
+/// transfer 500,000 polls a DELAY(1) apart, half a second by the loop it timed
+/// at boot. A snapshot restored on a host that runs the loop faster gives it
+/// less, 30 ms in one case, and IRIX then resets the graphics board under a
+/// healthy transfer.
 /// See clanker/gr2/vdma-timeout-and-tracing.md.
 pub const DMA_POLL_HOLD: std::time::Duration = std::time::Duration::from_micros(10);
 

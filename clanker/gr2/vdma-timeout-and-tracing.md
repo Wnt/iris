@@ -27,10 +27,13 @@ and read a PTE four times a word, ~0.75 us a word; now ~0.15 us).
 Context save/restore through the read port still costs ~1 us a word; it is
 paced by the HQ2 thread producing the words.
 
-**Untraced.** Under jitv2 the 500 000 polls take 30 ms of host time (measured:
-499 940 polls in 29.7 ms, M5), and a context image of 1784 words sometimes
-takes that long when the host schedules the worker or the HQ2 thread late.
-`fractal` on IRIX 4.0.5H lost Xsgi or the kernel to it in 2 of 3 runs. A
-DMA_RUN read of a running transfer therefore waits up to `DMA_POLL_HOLD`
-(10 us) for its end, which makes the budget seconds; 9 runs with a hold had no
-timeout.
+**Untraced, in a snapshot from a slower host.** IRIX times DELAY's loop at boot
+(ns a turn, the word at 0xffffb120 on IRIX 4.0.5H IP22) and a snapshot keeps it.
+The museum's snapshot has 76; three cold boots on the M5 gave 11, 11 and 13. The
+snapshot restored on the M5 therefore ran its 500 000 polls in 30 ms (499 940 in
+29.7 ms), and `fractal` lost Xsgi or the kernel to it in 2 of 3 runs. After a
+cold boot a poll takes about 1 us and 0 of 14 runs had a timeout, also with a
+busy or slowed host. A DMA_RUN read of a running transfer waits up to
+`DMA_POLL_HOLD` (10 us) for its end, which makes the budget seconds; 9 runs of
+the snapshot with a hold had no timeout. Every other DELAY of such a snapshot
+stays too short.
