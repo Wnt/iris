@@ -417,11 +417,16 @@ impl ShmPublisher {
         if ok {
             return Ok(());
         }
-        // Drop the old mapping before creating the new file so the rename never
-        // races our own live mapping.
-        let old = self.map.take().map(|m| (m.width, m.height));
+        let old = self.map.take();
         let m = Mapping::create(&self.path, width, height)?;
-        match old {
+        // A reader of the old file does not see the rename. A new sequence with
+        // no geometry makes it map the path again.
+        if let Some(old) = &old {
+            old.put_hdr(2, 0);
+            self.seq = self.seq.wrapping_add(2);
+            old.seq_word().store(self.seq, Ordering::Release);
+        }
+        match old.map(|m| (m.width, m.height)) {
             Some((ow, oh)) => eprintln!(
                 "iris: shm geometry {ow}x{oh} -> {width}x{height} (stride {})",
                 m.stride
@@ -540,5 +545,33 @@ impl Renderer for ShmPublisher {
 
     fn status(&self) -> String {
         format!("renderer=shm path={} seq={}", self.path, self.seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader keeps the file it mapped; a new geometry comes in another one.
+    #[test]
+    fn a_new_geometry_retires_the_old_file() {
+        let path = std::env::temp_dir().join(format!("iris-shmpub-{}", std::process::id()));
+        let mut p = ShmPublisher::new(path.to_str().unwrap().into(), true, None).unwrap();
+        p.ensure_map(1280, 1024).unwrap();
+        let reader = std::fs::File::open(&path).unwrap();
+        let word = |f: &std::fs::File, off: u64| {
+            use std::os::unix::fs::FileExt;
+            let mut b = [0; 4];
+            f.read_exact_at(&mut b, off).unwrap();
+            u32::from_ne_bytes(b)
+        };
+        assert_eq!((word(&reader, 8), word(&reader, 12)), (1280, 1024));
+        let seq = p.seq as u32;
+        p.ensure_map(1600, 1024).unwrap();
+        assert_eq!(word(&reader, 8), 0);
+        assert!(word(&reader, 24) != seq && word(&reader, 24) % 2 == 0);
+        let new = std::fs::File::open(&path).unwrap();
+        assert_eq!((word(&new, 8), word(&new, 12)), (1600, 1024));
+        std::fs::remove_file(&path).unwrap();
     }
 }
