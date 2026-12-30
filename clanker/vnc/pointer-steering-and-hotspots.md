@@ -25,3 +25,25 @@ Status: design notes for `src/hostinput.rs`, 2026-10-29.
   oscillated by 2-3 px), and gives up after 3 s without motion.
 - **GR2 glyph**: the arrow sits in columns 16..31 of the 32x32 mask; its
   hotspot is (16,0).
+
+## The station socket (`src/ctlsock.rs`): steering by the counts sent
+
+`MOVEA` read the cursor 40 ms after each step and sent what was still missing.
+A guest that draws 3D at 5 to 10 pictures a second moves its pointer later
+than that, so the same way was sent two or three times and the pointer went
+past the target and back.
+
+On a guest at one pixel a count (`xset m 1/1 0`) `Reckon` knows where the
+pointer is or will be from the counts alone, so a target is sent once, without
+a reading. The rate is checked at every stop under the arrow; a guest that
+fails the check (accelerated, or on Newport, where nothing is reckoned) is
+steered by the reading as before.
+
+Correcting the reading by the counts on their way was tried first and was not
+enough: a picture that comes up in mid-motion is booked with some of the
+motion in its hot spot, up to 31 px, and the count of what is left never
+came to nothing.
+
+Onyx2 on an Apple M5's efficiency cores, Performer's town at 10 pictures a
+second, 55 strokes with turns: within 3 px after 391 ms (median) and 1939 ms
+(worst) before, 138 and 484 now. At full speed 55 and 203 before, 0 and 19 now.
